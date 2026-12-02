@@ -1,0 +1,15 @@
+{
+  "name": "vladz",
+  "version": "0.5.1",
+  "description": "A product buddy that runs inside your own Claude Code: it reads your repo, talks your product through, checks launch readiness and makes small undoable changes on a branch.",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test install/install.test.mjs \"helper/test/*.test.js\"",
+    "test:install": "node --test install/install.test.mjs",
+    "test:helper": "node --test \"helper/test/*.test.js\""
+  }
+}

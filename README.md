@@ -1,0 +1,112 @@
+# VladZ
+
+VladZ is a product buddy that runs inside your own Claude Code, on your own Claude subscription: it reads your repo, talks your product through with you, tells you how ready it is to launch, and makes small changes only on a branch you can undo.
+
+## Start
+
+You need Claude Code, git and Node 22 or newer. Install it with one line, in bash (on Windows, Git Bash):
+
+```bash
+git clone https://github.com/cygaco/vladz && node vladz/install/install.mjs
+```
+
+In Windows PowerShell, run the two parts as two lines (`git clone https://github.com/cygaco/vladz`, then `node vladz/install/install.mjs`).
+
+Then, in your project's folder:
+
+```bash
+claude --agent vladz
+```
+
+The first thing to ask: "How ready is this to launch?" It reads your files and changes nothing. You get one score together with how much of it could be checked (for example "checked 6 of 9"), what it found and where, and what it could not check, with how to check that yourself. It finds things in files; that is not proof they work. Of your env files, it opens only files named as examples (such as .env.example) and reports key names, never values. It can check your session's folder or a folder inside it, not one reached through a link; for another folder, start a session there.
+
+## Two ways to use it
+
+- Directly: `claude --agent vladz`. VladZ is the one answering. That window has only VladZ's own tools, reading files plus its helper, so use your normal window for other work.
+- Inside any session: type `@` and pick `vladz` (or type `@agent-vladz`). Your session's assistant passes your words to VladZ and relays its answer.
+
+The second way was measured once (Claude Code 2.1.334, `claude -p` in a project with VladZ installed): `@agent-vladz` in a normal session reached VladZ, VladZ answered on opus as its file asks, and the session's assistant relayed the answer. Asked which tools it has there, VladZ named only its reading tools, its helper's tools and the tool that hands its answer back to the session; that list is VladZ's own account, not read from Claude Code.
+
+## What it needs
+
+- Claude Code, signed in with your own subscription. VladZ is an agent file plus a small helper. Nothing of ours calls a model. VladZ's own code opens no network connection; it runs git and your Claude Code, and the model work goes through your own Claude Code.
+- git.
+- Node 22 or newer.
+
+Tested with Claude Code 2.1.334 on Windows 11; macOS and Linux are not tested yet.
+
+## What it writes on your machine
+
+In your Claude config folder (`CLAUDE_CONFIG_DIR` if set, else `.claude` in your home folder):
+
+- `agents/vladz.md`, and its install record beside it (`.vladz-install.json`), so a later run knows whether you changed the file.
+- `vladz/helper/`, the small helper.
+- The helper's registration with Claude Code under the name `vladz` (user scope).
+- When you run jobs: `vladz/journal/` and `vladz/jobs/`.
+
+In your repo, a branch `vladz/<job id>` for each job.
+
+`--project <dir>` puts the agent file and helper in `<dir>/.claude` and the registration in the project's `.mcp.json` instead. Claude Code asks you once to accept it, and that file then holds the full path on your machine. If the `claude` command is not found, the files are still installed, the installer prints the registration command for you to run, and it exits with an error.
+
+## Update and remove
+
+**Update.** Run `git -C vladz pull`, then run the installer again. If you edited `vladz.md`, your version is first saved beside it as `vladz.md.user-<time>.bak`, and the installer prints where. The same happens to a `vladz.md` that is there without our record (one you placed yourself, or another agent named vladz), and to helper files. A server named `vladz` that you added yourself is not replaced; the installer tells you.
+
+**Remove.** `node vladz/install/install.mjs --uninstall` (add the same `--project` if you used it). If you edited `vladz.md`, or one is there that the installer did not put there, the uninstall stops before removing anything and names the file; move it out of the agents folder, then run it again. Otherwise it removes the agent file, the helper and its registration, and names any helper file you changed and it kept. Your job history (the `vladz` folder in your Claude config folder), your `.bak` files and the job branches stay until you delete them.
+
+Add `--dry-run` to any run to see what would happen without changing anything. `--help` lists every option.
+
+## How a change works
+
+A change is always a job:
+
+- VladZ names what it intends and the exact files. The helper refuses files with uncommitted changes, anything outside the repo, links, `.git`, `.claude`, `.mcp.json` and git hook folders.
+- The work happens on a new branch, `vladz/<job id>`. When the job finishes, only that job's files are committed, and you are put back on your branch. Your own staged and unstaged changes are not committed.
+- The finished job ends with a receipt line. To see or keep the result, run the command VladZ gives you, for example `git merge vladz/<job id>`.
+
+Your git hooks still run when the job commits, and they run whatever the repo holds. Look at a job's diff before you merge or run it.
+
+## Approval
+
+You approve the files and the intent, not the exact text. At the `notice` and `auto` levels the only check is Claude Code's own tool prompt before the start-job tool runs, and "always allow" or auto mode skips it. A job then starts under your Claude Code permission settings, which may allow it without asking; the receipt says so and does not claim you approved it. At the default level, `confirm`, the helper also asks you its own question when Claude Code can show it. In a non-interactive run (`claude -p`) that question is cancelled, so jobs are refused unless the level is `notice` or `auto`. To set the level, put this in `vladz/permission.json` in your Claude config folder:
+
+```json
+{ "permissionLevel": "notice" }
+```
+
+The levels are `confirm` (default), `notice` and `auto` (the helper asks nothing; the only check is Claude Code's own tool prompt) and `read_only` (no new jobs).
+
+## Back office
+
+Ask VladZ to run a job in the background. You are asked for one yes up front, with the folder, the files, the intent, the model, the effort and the full instructions the background run will follow. Then your own session gets one command to run in the background, from your session's folder. The yes works once, within 30 minutes, and the work lands on a new branch like any other job. The background run cannot start another job, plan a new one, or undo anything. It needs a live session that can show you the question; there is no other way to approve it. Afterwards ask VladZ for the result: the receipt shows the model and effort you requested, and the model the run really used as Claude Code reported it.
+
+One limit: the approval file is checked for damage, not forgery. Your own main session can write that folder, but it can already change any file, so the approval gives it nothing new; VladZ itself has no shell or write tool and its helper refuses to write there. A background run finds the helper the same way any session in that folder does: through the per-user registration the install made, or, for a `--project` install, through the project's `.mcp.json`.
+
+## Undo
+
+Ask VladZ to undo job `<job id>`. An unfinished job gets your files back; files it created are moved into the history folder, not deleted. A finished job is reverted with a new commit on its own branch. If it is already in your main line, VladZ does not touch that: it hands you the `git revert` command. It also refuses if the files changed since. A squash merge that drops the `vladz-job` line from the commit message is not recognised.
+
+The history is in `vladz/journal/` and `vladz/jobs/` in your Claude config folder (or in the folder named by `VLADZ_DATA_DIR`). The journal lists each job; `jobs` keeps the earlier contents of changed files. Uninstalling keeps both.
+
+## Model
+
+The file requests `model: opus`, an alias rather than a dated id. A request is not a guarantee. We measured two one-line calls with `claude -p --agent vladz` (Claude Code 2.1.332, project install):
+
+- default environment: the CLI reported `claude-opus-5-5`;
+- with `CLAUDE_CODE_SUBAGENT_MODEL=haiku` set: it still reported `claude-opus-5-5`.
+
+Called with `@` from a session running another model, the run's usage also listed `claude-opus-5-5` (one measurement, Claude Code 2.1.334). Not measured: a plan without opus, and a session started on a smaller model. A job's receipt line therefore says which model and effort were requested, not which model ran. Only the back office result also names the model that ran.
+
+The file also asks for `effort: high`. `claude --help` does not document agent file fields, so we have not confirmed that your version acts on it.
+
+## Tests
+
+```bash
+npm test
+```
+
+Both suites run (the installer and the helper). They use a stand-in for `claude`.
+
+## Licence
+
+GNU Affero General Public License v3.0, see `LICENSE`.
