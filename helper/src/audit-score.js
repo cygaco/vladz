@@ -2,6 +2,8 @@
 // average of the dimensions that could be scored. A dimension that could not be
 // scored is left out and explained; it is never counted as zero or as a pass.
 
+import { GUIDES, deletionGaps } from "./audit-launch.js";
+
 export const DIMENSIONS = [
   "product",
   "technical",
@@ -49,6 +51,9 @@ const SCORERS = {
     else gap(missing("a signature check on payment webhooks (only Stripe and Paddle checks are recognised)"));
     if (s.envKeys.length) v += 10;
     else gap(missing("key names in an env example file"));
+    // A secret that reaches the browser is found, not guessed: the lines saying
+    // where are among the findings.
+    if (s.browserSecrets.length || s.serviceRoleInBrowser.length) v = Math.min(v, 40);
     if (s.sensitive.length) {
       v = Math.min(v, 40);
       gap(`words that suggest sensitive data (${sensitiveNames(s)}): get a security review before launch`);
@@ -59,6 +64,7 @@ const SCORERS = {
     let v = 30;
     if (s.deletion) v += 30;
     else gap(missing("a way for people to delete their account"));
+    for (const text of deletionGaps(s)) gap(missing(text), GUIDES.deletion);
     if (s.dataExport) v += 20;
     else gap(missing("a way for people to export their data"));
     if (s.envKeys.length) v += 20;
@@ -174,7 +180,8 @@ export function scoreReadiness(state, { capHit = false } = {}) {
       excluded.push({ dimension_id: dimension, reason_code, cause_text, action_text });
       continue;
     }
-    dimensions[dimension] = clamp(SCORERS[dimension](state, (signal) => gaps.push({ dimension, signal })));
+    const gap = (signal, guide) => gaps.push(guide ? { dimension, signal, guide } : { dimension, signal });
+    dimensions[dimension] = clamp(SCORERS[dimension](state, gap));
   }
   const values = Object.values(dimensions);
   const score = values.length ? clamp(values.reduce((sum, v) => sum + v, 0) / values.length) : null;

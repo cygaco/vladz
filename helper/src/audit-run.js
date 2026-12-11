@@ -2,6 +2,7 @@
 // no network, starts no program and runs none of the product's code.
 
 import { detect } from "./audit-detect.js";
+import { launchLines } from "./audit-launch.js";
 import { DIMENSIONS, scoreReadiness } from "./audit-score.js";
 import { FILE_CAP, createReader, listRepo, openRepo, readInstallRecord } from "./audit-walk.js";
 
@@ -78,7 +79,11 @@ export function audit(repo, { cap = FILE_CAP, sessionDir } = {}) {
   const { score, dimensions, excluded, gaps } = scoreReadiness(state, { capHit: reader.counts.cap_hit });
 
   const scored_count = Object.keys(dimensions).length;
-  const findings = [...seen(state), ...gaps.map((gap) => ({ ...gap, path: null, line: null }))].sort(
+  // A line with a guide carries its address last; the others keep their four fields.
+  const gapLines = gaps.map(({ dimension, signal, guide }) =>
+    guide ? { dimension, signal, path: null, line: null, guide } : { dimension, signal, path: null, line: null },
+  );
+  const findings = [...seen(state), ...launchLines(state), ...gapLines].sort(
     (a, b) => DIMENSIONS.indexOf(a.dimension) - DIMENSIONS.indexOf(b.dimension),
   );
 

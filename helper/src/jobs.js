@@ -45,6 +45,10 @@ const MAX_INTENT = 300;
 const MAX_SUMMARY = 2000;
 const MAX_FILES = 50;
 const MAX_RESULT_TEXT = 8000;
+// The row security files run against the person's real project, so they must never
+// hold the key that skips every row rule. Matched by its names: service_role, *_SERVICE_ROLE_*.
+const ROW_SECURITY_FILES = new Set(["supabase-rls-inventory.sql", "rls-two-user-test.mjs"]);
+const SERVICE_ROLE_NAME = /service_role/i;
 const TRAILER = `${HANDLE}-job`;
 // The older product wrote this key; its commits are still recognised.
 const OLD_TRAILER = "Vlad-Job";
@@ -497,6 +501,10 @@ export function createJobs({ cwd = process.cwd(), env = process.env } = {}) {
     requireUnchanged(job, rel, abs);
     const bytes = makeContent(abs, rel);
     if (bytes.length > MAX_BYTES) throw new Refusal("the content is over 1 MB");
+    const name = rel.split(/[\\/]/).at(-1).toLowerCase();
+    if (ROW_SECURITY_FILES.has(name) && SERVICE_ROLE_NAME.test(bytes.toString("utf8"))) {
+      throw new Refusal(`${rel} names the service-role key; the row security files use only the public key`);
+    }
 
     if (!job.before.has(rel)) {
       const hash = hashOf(abs);

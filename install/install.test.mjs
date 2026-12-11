@@ -803,7 +803,7 @@ test("the registered server name, the agent file's tool list and the server's to
 
 test("the agent file and the helper carry the same version", () => {
   const { version } = JSON.parse(read(join(repo, "helper", "package.json")));
-  assert.equal(version, "0.5.1");
+  assert.equal(version, "0.7.0");
   assert.equal(/^version:[ \t]*(\S+)/m.exec(agentText)[1], version);
 });
 
@@ -1276,6 +1276,13 @@ test("the agent file adds the direct-mode line in its first reply and calls itse
   assert.ok(agentTemplate.includes("You can also talk to me directly: start a window in your project folder with `claude --agent vladz`."));
   assert.match(agentText, /^description: "VladZ, /m);
   assert.match(agentText, /You are VladZ,/);
+});
+
+test("the agent file names VladZ a virtual co-founder and vibe-code buddy, and asks a calling session to show its reply under one line", () => {
+  const description = /^description: "(.*)"$/m.exec(agentText)?.[1] ?? "";
+  assert.match(description, /^VladZ, a virtual co-founder and vibe-code buddy/);
+  assert.ok(description.includes("start your answer with the line 'Replying as VladZ:' and then give its reply word for word"), description);
+  assert.match(agentText, /introduce yourself in a few words as\s+VladZ, their virtual co-founder and vibe-code buddy/);
 });
 
 // Keep this one last.

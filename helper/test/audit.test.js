@@ -4,10 +4,11 @@ import { readFileSync, readdirSync, symlinkSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { envKeys } from "../src/audit-detect.js";
+import { detect, envKeys } from "../src/audit-detect.js";
+import { GUIDES } from "../src/audit-launch.js";
 import { audit as runAudit } from "../src/audit-run.js";
 import { createReader, listRepo, readInstallRecord } from "../src/audit-walk.js";
-import { DIMENSIONS } from "../src/audit-score.js";
+import { DIMENSIONS, scoreReadiness } from "../src/audit-score.js";
 import { createServer } from "../src/mcp.js";
 import { readinessAudit as runTool, summaryLine } from "../src/readiness.js";
 import { isWellFormedReceiptEnvelope, MODEL_NOTE } from "../src/receipt.js";
@@ -74,8 +75,10 @@ test("the reply holds the receipt, one score with its coverage, findings, limits
     "install_record",
   ]);
   for (const f of body.findings) {
-    assert.deepEqual(Object.keys(f), ["dimension", "signal", "path", "line"]);
+    const keys = ["dimension", "signal", "path", "line"];
+    assert.deepEqual(Object.keys(f), "guide" in f ? [...keys, "guide"] : keys);
     assert.ok(DIMENSIONS.includes(f.dimension));
+    if ("guide" in f) assert.ok(Object.values(GUIDES).includes(f.guide), f.guide);
   }
   const deletion = body.findings.find((f) => f.signal === "found: what looks like account deletion");
   assert.deepEqual([deletion.path, deletion.line], ["src/account.ts", 3]);
@@ -573,4 +576,268 @@ test("the import check does speak up", () => {
 
 test("the signal the link tests look for is one the audit does find", () => {
   assert.ok(signals(audit(outside().dir)).includes("found: what looks like account deletion"));
+});
+
+// ---- the launch checks from the guides: each has a folder with the fault and one without
+
+const linesFor = (result, start) => result.findings.filter((f) => f.signal.startsWith(start));
+/** Each area's own number, which the reply does not carry. */
+const areas = (dir) => {
+  const listing = listRepo(dir, readInstallRecord(dir));
+  return scoreReadiness(detect(listing, createReader(dir).read)).dimensions;
+};
+const where = (lines) => lines.map((f) => [f.path, f.line, f.guide]);
+const SECRET_NAME = "found: env name ";
+const IN_BROWSER = 'found: the Supabase service-role key is named in a file marked "use client"';
+
+test("a secret-looking env name with a browser prefix is found by name, never by value, and caps security at 40", () => {
+  const bad = repoWith({
+    "package.json": pkg("next", "@supabase/supabase-js"),
+    ".env.example": "NEXT_PUBLIC_SUPABASE_URL=\nNEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY=value-never-shown-1\n",
+    "src/a.ts": "supabase.auth.getUser();\nconst k = import.meta.env.VITE_STRIPE_SECRET_KEY;\n",
+  });
+  // The same folder, with the secret names kept on the server side.
+  const good = repoWith({
+    "package.json": pkg("next", "@supabase/supabase-js"),
+    ".env.example":
+      "NEXT_PUBLIC_SUPABASE_URL=\nSUPABASE_SERVICE_ROLE_KEY=value-never-shown-1\nNEXT_PUBLIC_SECRETARY_NAME=\nNEXT_PUBLIC_PRIVATE_BETA=\n",
+    "src/a.ts": "supabase.auth.getUser();\nconst k = import.meta.env.STRIPE_SECRET_KEY;\n",
+  });
+  const found = audit(bad);
+  assert.deepEqual(
+    linesFor(found, SECRET_NAME).map((f) => [f.signal.split(" ")[3], f.path, f.line, f.guide]),
+    [
+      ["NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY", ".env.example", 2, GUIDES.rowSecurity],
+      ["VITE_STRIPE_SECRET_KEY", "src/a.ts", 2, GUIDES.publish],
+    ],
+  );
+  assert.ok(!readinessAudit({ repo: bad }).includes("value-never-shown-1"));
+  const clean = audit(good);
+  assert.deepEqual(linesFor(clean, SECRET_NAME), []);
+  assert.deepEqual([areas(bad).security, areas(good).security], [40, 80]);
+  assert.deepEqual({ ...areas(bad), security: 0 }, { ...areas(good), security: 0 });
+  assert.equal(found.readiness.coverage, "checked 9 of 9");
+});
+
+test('the service-role key named in a "use client" file is found and caps security; on the server it is not', () => {
+  const files = (name, text) => ({ "package.json": pkg("next", "@supabase/supabase-js"), ".env.example": "X=\n", [name]: text });
+  const badDir = repoWith(files("app/admin/panel.tsx", '"use client";\n\nconst k = process.env.SUPABASE_SERVICE_ROLE_KEY;\n'));
+  assert.deepEqual(where(linesFor(audit(badDir), IN_BROWSER)), [["app/admin/panel.tsx", 3, GUIDES.rowSecurity]]);
+  const goodDir = repoWith(files("app/admin/route.ts", "\n\nconst k = process.env.SUPABASE_SERVICE_ROLE_KEY;\n"));
+  assert.deepEqual(linesFor(audit(goodDir), IN_BROWSER), []);
+  assert.deepEqual([areas(badDir).security, areas(goodDir).security], [40, 60]);
+  // A word that only starts like the key's name is not the key.
+  const label = repoWith(files("app/admin/help.tsx", '"use client";\nconst t = SERVICE_ROLE_HELP_TEXT;\n'));
+  assert.deepEqual(linesFor(audit(label), IN_BROWSER), []);
+  assert.equal(areas(label).security, 60);
+});
+
+test("a browser secret read after a hundred other env names is still found and still caps security", () => {
+  const many = Array.from({ length: 120 }, (_, i) => `process.env.NAME_${i};`).join("\n");
+  const dir = repoWith({
+    "package.json": pkg("next"),
+    ".env.example": "X=\n",
+    "src/a.ts": `${many}\nconst k = process.env.NEXT_PUBLIC_STRIPE_SECRET_KEY;\n`,
+  });
+  assert.deepEqual(where(linesFor(audit(dir), SECRET_NAME)), [["src/a.ts", 121, GUIDES.publish]]);
+  assert.equal(areas(dir).security, 40);
+});
+
+test("env names the code reads but no example file lists are named; platform names and a missing example file are not", () => {
+  const code = "const a = process.env.STRIPE_SECRET_KEY;\nconst b = process.env['RESEND_API_KEY'];\nprocess.env.NODE_ENV;\nprocess.env.VERCEL_URL;\n";
+  const UNLISTED = "check: env name ";
+  const bad = audit(repoWith({ "package.json": pkg("next"), ".env.example": "STRIPE_SECRET_KEY=\n", "src/a.ts": code }));
+  assert.deepEqual(
+    linesFor(bad, UNLISTED).map((f) => [f.dimension, f.signal.split(" ")[3], f.path, f.line, f.guide]),
+    [["deployment", "RESEND_API_KEY", "src/a.ts", 2, GUIDES.publish]],
+  );
+  const good = audit(
+    repoWith({ "package.json": pkg("next"), ".env.example": "STRIPE_SECRET_KEY=\nRESEND_API_KEY=\n", "src/a.ts": code }),
+  );
+  assert.deepEqual(linesFor(good, UNLISTED), []);
+  const noExample = audit(repoWith({ "package.json": pkg("next"), "src/a.ts": code }));
+  assert.deepEqual(linesFor(noExample, UNLISTED), []);
+  assert.ok(signals(noExample).includes(NOT_FOUND + "key names in an env example file"));
+});
+
+test("hardcoded local and preview addresses are found by kind, without the address itself", () => {
+  const LOCAL = "check: a hardcoded local address";
+  const PREVIEW = "check: a hardcoded Vercel address";
+  const bad = repoWith({
+    "package.json": pkg("next"),
+    "src/url.ts": "export const base = process.env.NEXT_PUBLIC_SITE_URL ?? 'http://localhost:3000';\n",
+    "src/auth.ts": "\nconst redirectTo = 'https://my-app-git-main-someone.vercel.app/auth/callback';\n",
+  });
+  const found = audit(bad);
+  assert.deepEqual(where(linesFor(found, LOCAL)), [["src/url.ts", 1, GUIDES.publish]]);
+  assert.deepEqual(where(linesFor(found, PREVIEW)), [["src/auth.ts", 2, GUIDES.publish]]);
+  assert.ok(!readinessAudit({ repo: bad }).includes("my-app-git-main-someone"));
+  const good = audit(
+    repoWith({
+      "package.json": pkg("next"),
+      "src/dev.ts": "if (location.hostname === 'localhost') debug();\n// see http://localhost:3000\n",
+      "next.config.js": "module.exports = { images: { domains: ['x.vercel.app', 'http://localhost:3000'] } };\n",
+    }),
+  );
+  assert.deepEqual([...linesFor(good, LOCAL), ...linesFor(good, PREVIEW)], []);
+});
+
+test("account deletion that leaves the sign-in, the billing or the files behind is said, as not found in the files read", () => {
+  const app = (deletion) =>
+    repoWith({
+      "package.json": pkg("next", "@supabase/supabase-js", "stripe"),
+      "src/session.ts": "await supabase.auth.getUser();\nawait supabase.storage.from('avatars').upload(p, f);\n",
+      "src/account.ts": deletion,
+    });
+  const next = "next to what looks like account deletion";
+  const gapsOf = (result) => linesFor(result, NOT_FOUND).filter((f) => f.signal.endsWith(next));
+  const fakeDir = app("export async function deleteAccount(id) {\n  await supabase.from('profiles').delete().eq('id', id);\n}\n");
+  const fake = audit(fakeDir);
+  assert.deepEqual(
+    gapsOf(fake).map((f) => [f.dimension, f.signal, f.path, f.guide]),
+    [
+      ["privacy", `${NOT_FOUND}a call that removes the sign-in itself (Supabase auth.admin.deleteUser), ${next}`, null, GUIDES.deletion],
+      ["privacy", `${NOT_FOUND}a call that cancels the subscription (Stripe subscriptions.cancel), ${next}`, null, GUIDES.deletion],
+      ["privacy", `${NOT_FOUND}a call that removes the person's stored files (remove from storage), ${next}`, null, GUIDES.deletion],
+    ],
+  );
+  const realDir = app(
+    "export async function deleteAccount(user) {\n  await stripe.subscriptions.cancel(sub);\n" +
+      "  await supabaseAdmin.storage\n    .from('avatars')\n    .remove(paths);\n  await supabaseAdmin.auth.admin.deleteUser(user.id);\n}\n",
+  );
+  const real = audit(realDir);
+  assert.deepEqual(gapsOf(real), []);
+  assert.ok(signals(real).includes(DELETION));
+  const none = audit(app("export const x = 1;\n"));
+  assert.deepEqual(gapsOf(none), []);
+  assert.ok(signals(none).includes(NOT_FOUND + "a way for people to delete their account"));
+  // These lines say what to check; they move no score.
+  assert.deepEqual(areas(fakeDir), areas(realDir));
+  // With Clerk, removing the sign-in is its users.deleteUser.
+  const clerk = (code) =>
+    gapsOf(audit(repoWith({ "package.json": pkg("next", "@clerk/nextjs"), "src/account.ts": code }))).map((f) => f.signal);
+  assert.deepEqual(clerk("export async function deleteAccount(id) { await db.users.remove(id); }\n"), [
+    `${NOT_FOUND}a call that removes the sign-in itself (Clerk users.deleteUser), ${next}`,
+  ]);
+  assert.deepEqual(clerk("export async function deleteAccount(id) { await clerkClient.users.deleteUser(id); }\n"), []);
+});
+
+test("Supabase SQL: tables without row security, open rules, insert rules without WITH CHECK and sign-in links without ON DELETE are found by place only", () => {
+  const ROW = "check: a table is created here";
+  const OFF = "check: row level security is switched off";
+  const OPEN = "check: a row rule here has an always-true condition";
+  const INSERT = "check: an insert rule here has no WITH CHECK";
+  const LINK = "check: a link to the sign-in users";
+  const kinds = [ROW, OFF, OPEN, INSERT, LINK];
+  const bad = repoWith({
+    "package.json": pkg("next", "@supabase/supabase-js"),
+    "src/a.ts": "x();\n",
+    "supabase/migrations/001_init.sql": [
+      "create table public.clientroster (id uuid primary key, user_id uuid references auth.users(id));",
+      "create table if not exists items (id uuid primary key);",
+      "alter table items enable row level security;",
+      'create policy "zzopenread" on public.items for select using (true);',
+      'create policy "add" on public.items for insert to authenticated;',
+      "alter table public.auditlog disable row level security;",
+      "",
+    ].join("\n"),
+  });
+  const found = audit(bad);
+  assert.deepEqual(
+    kinds.map((kind) => where(linesFor(found, kind))),
+    [
+      [["supabase/migrations/001_init.sql", 1, GUIDES.rowSecurity]],
+      [["supabase/migrations/001_init.sql", 6, GUIDES.rowSecurity]],
+      [["supabase/migrations/001_init.sql", 4, GUIDES.rowSecurity]],
+      [["supabase/migrations/001_init.sql", 5, GUIDES.rowSecurity]],
+      [["supabase/migrations/001_init.sql", 1, GUIDES.deletion]],
+    ],
+  );
+  assert.equal(linesFor(found, LINK)[0].dimension, "privacy");
+  const text = readinessAudit({ repo: bad });
+  for (const name of ["clientroster", "auditlog", "zzopenread"]) assert.ok(!text.includes(name), name);
+
+  const goodDir = repoWith({
+      "package.json": pkg("next", "@supabase/supabase-js"),
+      "src/a.ts": "x();\n",
+      "supabase/migrations/001_notes.sql": [
+        "-- create table public.ghost (id int);",
+        "/* create policy x on notes for select using (true); */",
+        "create table public.notes (id uuid, user_id uuid references auth.users (id) on delete cascade);",
+        "create table private.jobs (id int);",
+        "create policy \"own\" on public.notes for insert to authenticated with check ((select auth.uid()) = user_id);",
+        "create policy \"note\" on public.notes for update using ((select auth.uid()) = user_id);",
+        "",
+      ].join("\n"),
+      "supabase/migrations/002_rls.sql": "alter table public.notes enable row level security;\n",
+      "db/legacy.sql": "create table open_table (id int);\n",
+  });
+  assert.deepEqual(kinds.flatMap((kind) => linesFor(audit(goodDir), kind)), []);
+  // These lines say what to check; they move no score.
+  assert.deepEqual(areas(bad), areas(goodDir));
+});
+
+test("values in SQL, env example and source strings never reach the detector's output or the reply, though their places do", () => {
+  const address = "planted.person@example.com";
+  const site = "https://planted-host-5k.example.com/callback";
+  const [seedKey, envKey, sqlKey] = ["sk_live_PLANTEDseed7q2w", "sk_live_PLANTEDenv3x9", "sk_live_PLANTEDsql9f3k"];
+  const [quoted, glued, bracketed] = ["AKIAPLANTEDQUOTED7Q2W", "PLANTEDGLUEDx9k2", "AKIAPLANTEDBRACKET4K8"];
+  const dir = repoWith({
+    "package.json": pkg("next", "@supabase/supabase-js"),
+    "src/a.ts":
+      `supabase.auth.getUser();\nconst note = "see process.env.${quoted} and 'process.env.${quoted}'";\nconst k = process.env.${glued};\n` +
+      `const b = "see process.env['${bracketed}']";\nconst real = process.env["REAL_BRACKET_NAME"];\n`,
+    ".env.example": `STRIPE_SECRET_KEY=${envKey}\nNEXT_PUBLIC_STRIPE_SECRET=${envKey}\nSITE_URL="${site}"\n`,
+    "supabase/seed.sql": `insert into public.profiles (email, site, token) values ('${address}', '${site}', '${seedKey}');\n`,
+    "supabase/migrations/001.sql": [
+      `create table public.tokens (k text default '${sqlKey}', owner text default '${address}');`,
+      `create policy "p_${sqlKey}" on public.tokens for select using (true);`,
+      `create policy "i" on public.tokens for insert to authenticated;`,
+      `alter table public.tokens disable row level security;`,
+      `create table public.links (u uuid references auth.users(id) default '${site}');`,
+      "",
+    ].join("\n"),
+  });
+  const listing = listRepo(dir, readInstallRecord(dir));
+  const output = JSON.stringify(detect(listing, createReader(dir).read)) + "\n" + readinessAudit({ repo: dir });
+  // The glued token's upper-case start is what a name match without an end boundary would take.
+  for (const value of [address, site, seedKey, envKey, sqlKey, quoted, "PLANTEDGLUED", bracketed]) {
+    assert.ok(!output.includes(value), value);
+  }
+  // A real read in either form is still a name the check reports.
+  assert.ok(output.includes("REAL_BRACKET_NAME"));
+  // Not empty: the lines about those places are all there.
+  const result = audit(dir);
+  const starts = [
+    SECRET_NAME,
+    "check: a table is created here",
+    "check: row level security is switched off",
+    "check: a row rule here has an always-true condition",
+    "check: an insert rule here",
+    "check: a link to the sign-in users",
+  ];
+  for (const start of starts) assert.ok(linesFor(result, start).length, start);
+  assert.ok(signals(result).includes("found: env example key name STRIPE_SECRET_KEY"));
+});
+
+test("text after ${ inside an ordinary quoted string is not read as an env name; inside a template it is", () => {
+  const [inDouble, inSingle] = ["PLANTEDINDOUBLE7Q2W", "PLANTEDINSINGLE4K8"];
+  const dir = repoWith({
+    "package.json": pkg("next"),
+    ".env.example": "X=\n",
+    // Lines 1 and 2 are ordinary strings, where ${ is only text; line 3 is a template, where it starts code.
+    "src/a.ts": [
+      'const note = "${process.env.' + inDouble + '}";',
+      "const other = '${ process.env." + inSingle + " }';",
+      "const url = `${process.env.REAL_TEMPLATE_NAME}/path`;",
+      "",
+    ].join("\n"),
+  });
+  const listing = listRepo(dir, readInstallRecord(dir));
+  const output = JSON.stringify(detect(listing, createReader(dir).read)) + "\n" + readinessAudit({ repo: dir });
+  for (const value of [inDouble, inSingle]) assert.ok(!output.includes(value), value);
+  assert.deepEqual(
+    linesFor(audit(dir), "check: env name ").map((f) => [f.signal.split(" ")[3], f.path, f.line]),
+    [["REAL_TEMPLATE_NAME", "src/a.ts", 3]],
+  );
 });

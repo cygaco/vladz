@@ -1,6 +1,6 @@
 # VladZ
 
-VladZ is a product buddy that runs inside your own Claude Code, on your own Claude subscription: it reads your repo, talks your product through with you, tells you how ready it is to launch, and makes small changes only on a branch you can undo.
+VladZ is a virtual co-founder and vibe-code buddy that runs inside your own Claude Code, on your own Claude subscription: it reads your repo, talks your product through with you, tells you how ready it is to launch, and makes small changes only on a branch you can undo.
 
 ## Start
 
@@ -18,14 +18,16 @@ Then, in your project's folder:
 claude --agent vladz
 ```
 
-The first thing to ask: "How ready is this to launch?" It reads your files and changes nothing. You get one score together with how much of it could be checked (for example "checked 6 of 9"), what it found and where, and what it could not check, with how to check that yourself. It finds things in files; that is not proof they work. Of your env files, it opens only files named as examples (such as .env.example) and reports key names, never values. It can check your session's folder or a folder inside it, not one reached through a link; for another folder, start a session there.
+The first thing to ask: "How ready is this to launch?" It reads your files and changes nothing. You get one score together with how much of it could be checked (for example "checked 6 of 9"), what it found and where, and what it could not check, with how to check that yourself. It finds things in files; that is not proof they work. Of your env files, it opens only files named as examples (such as .env.example) and reports key names, never values. It can check your session's folder or a folder inside it, not one reached through a link; for another folder, start a session there. It also looks for launch faults the guides on vladz.ai describe and names the guide for each: secret-looking env names with a browser prefix, env names the code reads that no example file it read lists, hardcoded local or Vercel addresses, account deletion where it saw no step that removes the sign-in, stops the billing or removes stored files, and, in SQL files under supabase/, tables without row level security and rules with an always-true condition. Only a secret-looking name with a browser prefix, or the service-role key named in browser code, changes the score (security is then 40 at most); the rest are places to check. Asked for Supabase row security files, it writes a read-only SQL inventory and a two-user test script as a job.
 
 ## Two ways to use it
 
 - Directly: `claude --agent vladz`. VladZ is the one answering. That window has only VladZ's own tools, reading files plus its helper, so use your normal window for other work.
-- Inside any session: type `@` and pick `vladz` (or type `@agent-vladz`). Your session's assistant passes your words to VladZ and relays its answer.
+- Inside any session: type `@` and pick `vladz` (or type `@agent-vladz`). Your session's assistant passes your words to VladZ and relays its answer. VladZ's file asks it to start with the line "Replying as VladZ:" and then give VladZ's reply word for word.
 
 The second way was measured once (Claude Code 2.1.334, `claude -p` in a project with VladZ installed): `@agent-vladz` in a normal session reached VladZ, VladZ answered on opus as its file asks, and the session's assistant relayed the answer. Asked which tools it has there, VladZ named only its reading tools, its helper's tools and the tool that hands its answer back to the session; that list is VladZ's own account, not read from Claude Code.
+
+The reply line was measured five times (Claude Code 2.1.340, `claude -p` in a test project, the session on `claude-fable-5-2`, with `@vladz` and with `@agent-vladz`): each time the answer started with "Replying as VladZ:" and the rest was VladZ's reply, unchanged. It is a request to your session's assistant, not a guarantee; a window where you pick vladz from the menu, and other models, were not measured.
 
 ## What it needs
 

@@ -1,7 +1,7 @@
 {
   "name": "vladz",
-  "version": "0.5.1",
-  "description": "A product buddy that runs inside your own Claude Code: it reads your repo, talks your product through, checks launch readiness and makes small undoable changes on a branch.",
+  "version": "0.7.0",
+  "description": "A virtual co-founder and vibe-code buddy that runs inside your own Claude Code: it reads your repo, talks your product through, checks launch readiness and makes small undoable changes on a branch.",
   "private": true,
   "license": "AGPL-3.0-only",
   "engines": {

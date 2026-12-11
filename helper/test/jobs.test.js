@@ -128,6 +128,25 @@ test("a bad job id never reaches the file system", async () => {
   assert.ok(!existsSync(path.join(ctx.data, "journal")));
 });
 
+test("the row security files are refused if they name the service-role key, written or edited; other files are not", async () => {
+  const ctx = setup();
+  const files = ["supabase-rls-inventory.sql", "checks/RLS-Two-User-Test.mjs", "notes.md"];
+  const job = await start(ctx, files, "write the row security check files");
+  const write = (file, content) => ctx.jobs.writeFile({ job, path: file, content });
+  const NAMES_IT = /names the service-role key; the row security files use only the public key/;
+  assert.throws(() => write(files[0], "select 1; -- set role service_role;\n"), NAMES_IT);
+  assert.throws(() => write(files[1], "const key = process.env.SUPABASE_SERVICE_ROLE_KEY;\n"), NAMES_IT);
+  assert.ok(!existsSync(path.join(ctx.repo, files[0])));
+  const script = "// Uses only the public (anon) key and two throwaway accounts.\nconst key = process.env.SUPABASE_ANON_KEY;\n";
+  write(files[1], script);
+  assert.throws(
+    () => ctx.jobs.editFile({ job, path: files[1], old_text: "SUPABASE_ANON_KEY", new_text: "SUPABASE_SERVICE_ROLE_KEY" }),
+    NAMES_IT,
+  );
+  assert.equal(get(ctx.repo, files[1]), script);
+  write(files[2], "The admin key is SUPABASE_SERVICE_ROLE_KEY; keep it on the server.\n");
+});
+
 test("editing needs exactly one match, keeps Windows line endings, and content is capped at 1 MB", async () => {
   const ctx = setup();
   put(ctx.repo, "crlf.txt", "one\r\ntwo\r\naa\r\naa\r\n");

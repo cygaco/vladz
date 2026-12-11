@@ -3,6 +3,7 @@
 // only provider names, env key names, paths and line numbers do.
 
 import path from "node:path";
+import { readSupabaseSql } from "./audit-sql.js";
 import { ENV_EXAMPLES } from "./audit-walk.js";
 
 const SOURCE_EXT = new Set([".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"]);
@@ -24,7 +25,50 @@ const SOURCE_SIGNALS = {
   pricing: [/\/pricing|PricingTable|<Pricing/],
   deletion: [/delete[\s_-]?account/i, /DELETE[\s\S]{0,30}\/api\/(account|user)/i, /deleteUser\s*\(/],
   dataExport: [/export[\s_-]?(my[\s_-]?)?data/i, /data[\s_-]?export/i, /downloadMyData/i],
+  // What real account deletion also has to do: remove the sign-in, stop the
+  // billing, remove the stored files.
+  supabaseUserDelete: [/auth\s*\.\s*admin\s*\.\s*deleteUser\s*\(/],
+  anyUserDelete: [/deleteUser\s*\(/],
+  clerkUserDelete: [/\busers\s*\.\s*deleteUser\s*\(/],
+  stripeCancel: [/subscriptions\s*\.\s*(?:cancel|del)\s*\(/],
+  otherCancel: [/cancelSubscription\s*\(/, /subscriptions\s*\.\s*cancel\s*\(/],
+  storageUse: [/\.storage\s*\.\s*from\s*\(/, /getStorage\s*\(/],
+  storageRemove: [/\.storage[\s\S]{0,200}?\.remove\s*\(/, /deleteObject\s*\(/],
 };
+
+// Env names a browser build is given; one of these naming a secret puts it in
+// every visitor's browser.
+const BROWSER_SECRET = /^(?:NEXT_PUBLIC|VITE|EXPO_PUBLIC|REACT_APP)_(?:[A-Z0-9]+_)*?(?:SECRET|SERVICE_ROLE|PRIVATE_KEY)(?:_|$)/;
+// Names the hosting platform or the tools set by themselves.
+const PLATFORM_ENV = /^(?:NODE_ENV|NEXT_RUNTIME|CI|PORT|VERCEL(?:_[A-Z0-9_]+)?)$/;
+// process.env.NAME, process.env["NAME"] and Vite's meta env; a name ends where an
+// identifier ends, so the start of a longer token is never taken. The [o] keeps
+// this line from reading as a module statement to the allowed-modules test.
+const ENV_READ = /\b(?:process\.env|imp[o]rt\.meta\.env)\.([A-Z][A-Z0-9_]*)(?![\w$])|\bprocess\.env\[\s*["'`]([A-Z][A-Z0-9_]*)["'`]\s*\]/g;
+const USE_CLIENT = /^\s*["']use client["']/;
+// The service-role key's own name, not any word that starts with it.
+const SERVICE_ROLE = /\b[A-Z0-9_]*SERVICE_ROLE(?:_KEY|_SECRET)?\b/;
+
+/**
+ * Whether `index` sits inside a quoted string on its line, so text there is not code.
+ * A `${` right before it starts code inside a template.
+ */
+function inString(code, index) {
+  let quote = null;
+  for (let at = code.lastIndexOf("\n", index - 1) + 1; at < index; at += 1) {
+    if (quote && code[at] === "\\") at += 1;
+    else if (quote ? code[at] === quote : "\"'`".includes(code[at])) quote = quote ? null : code[at];
+  }
+  // Only a template has code inside it; in an ordinary quoted string a `${` is text.
+  if (quote === "`" && /\$\{\s*$/.test(code.slice(Math.max(0, index - 8), index))) return false;
+  return quote !== null;
+}
+// A local address with a scheme or a port, or a Vercel preview host.
+const PREVIEW_ADDRESSES = [
+  ["local", /\bhttps?:\/\/(?:localhost|127\.0\.0\.1)(?![\w.-])|(?<![\w.-])(?:localhost|127\.0\.0\.1):\d{2,5}(?!\d)/],
+  ["preview", /(?<![\w-])[a-z0-9-]+\.vercel\.app(?![\w-])/i],
+];
+const MAX_PER_KIND = 20;
 
 // Whole words only. A letter or digit on either side makes it another word;
 // "_" and "-" separate words, so "patient_id" still counts.
@@ -80,6 +124,10 @@ function searchSources(files, read) {
     ...Object.entries(SENSITIVE).map(([name, re]) => [`sensitive:${name}`, [re]]),
   ];
   const found = new Map();
+  const envReads = new Map();
+  const browserSecretReads = new Map();
+  const serviceRoleInBrowser = [];
+  const previewAddresses = [];
   let sourceCount = 0;
   for (const rel of files.filter(isSource)) {
     const raw = read(rel);
@@ -87,6 +135,24 @@ function searchSources(files, read) {
     sourceCount++;
     const code = stripComments(raw);
     const isConfig = CONFIG_FILE.test(path.posix.basename(rel));
+    for (const match of code.matchAll(ENV_READ)) {
+      const name = match[1] ?? match[2];
+      if (name.length > MAX_KEY_LENGTH || inString(code, match.index)) continue;
+      const at = () => ({ path: rel, line: lineAt(code, match.index) });
+      if (!envReads.has(name) && envReads.size < MAX_ENV_KEYS) envReads.set(name, at());
+      // Kept apart from the list above, so a long list cannot crowd one out.
+      if (BROWSER_SECRET.test(name) && !browserSecretReads.has(name) && browserSecretReads.size < MAX_PER_KIND) {
+        browserSecretReads.set(name, at());
+      }
+    }
+    const serviceRole = USE_CLIENT.test(code) ? SERVICE_ROLE.exec(code) : null;
+    if (serviceRole && serviceRoleInBrowser.length < MAX_PER_KIND) {
+      serviceRoleInBrowser.push({ path: rel, line: lineAt(code, serviceRole.index) });
+    }
+    for (const [kind, re] of isConfig ? [] : PREVIEW_ADDRESSES) {
+      const match = re.exec(code);
+      if (match && previewAddresses.length < MAX_PER_KIND) previewAddresses.push({ kind, path: rel, line: lineAt(code, match.index) });
+    }
     for (const [name, patterns] of wanted) {
       if (isConfig && name.startsWith("sensitive:")) continue;
       if (found.has(name)) continue;
@@ -98,7 +164,7 @@ function searchSources(files, read) {
       }
     }
   }
-  return { found, sourceCount };
+  return { found, sourceCount, envReads, browserSecretReads, serviceRoleInBrowser, previewAddresses };
 }
 
 /** package.json as {state, deps: Map of name to line number or null}. */
@@ -228,7 +294,11 @@ export function detect(listing, read) {
       if (env.length < MAX_ENV_KEYS && !env.some((seen) => seen.name === key.name)) env.push({ ...key, path: file });
     }
   }
-  const { found, sourceCount } = searchSources(listing.files, read);
+  const { found, sourceCount, envReads, browserSecretReads, serviceRoleInBrowser, previewAddresses } = searchSources(
+    listing.files,
+    read,
+  );
+  const sql = readSupabaseSql(listing.files, read);
 
   /** The first listed dependency among `names`, as {provider, path, line}. */
   const dep = (provider, ...names) => {
@@ -314,6 +384,42 @@ export function detect(listing, read) {
     else if (found.has(`sensitive:${name}`)) sensitive.push({ name, ...found.get(`sensitive:${name}`) });
   }
 
+  // Each name once, an example file's place first, then the first place in code.
+  const browserSecrets = [];
+  for (const [name, at] of [...env.map((key) => [key.name, key]), ...browserSecretReads]) {
+    if (BROWSER_SECRET.test(name) && !browserSecrets.some((seen) => seen.name === name)) {
+      browserSecrets.push({ name, path: at.path, line: at.line });
+    }
+  }
+  // Only when the example list is there and complete, or every name would look unlisted.
+  const listed = new Set(env.map((key) => key.name));
+  const unlistedEnv =
+    env.length && env.length < MAX_ENV_KEYS
+      ? [...envReads]
+          .filter(([name]) => !listed.has(name) && !PLATFORM_ENV.test(name))
+          .slice(0, MAX_PER_KIND)
+          .map(([name, at]) => ({ name, ...at }))
+      : [];
+
+  // What the deletion code was seen to do; null where the check cannot tell.
+  const deletion = found.get("deletion") ?? null;
+  const signInDelete =
+    auth?.provider === "supabase"
+      ? ["Supabase auth.admin.deleteUser", found.has("supabaseUserDelete")]
+      : auth?.provider === "firebase"
+        ? ["Firebase deleteUser", found.has("anyUserDelete")]
+        : auth?.provider === "clerk"
+          ? ["Clerk users.deleteUser", found.has("clerkUserDelete")]
+          : null;
+  const cancel =
+    payments?.provider === "stripe"
+      ? ["Stripe subscriptions.cancel", found.has("stripeCancel")]
+      : payments
+        ? [`${payments.provider} cancelSubscription`, found.has("otherCancel")]
+        : null;
+  const fileRemoval = found.has("storageUse") ? ["remove from storage", found.has("storageRemove")] : null;
+  const deletionCovers = deletion ? { signInDelete, cancel, fileRemoval } : null;
+
   return {
     packageState: pkg.state,
     sourceCount,
@@ -329,9 +435,15 @@ export function detect(listing, read) {
     deploy,
     landing,
     pricing,
-    deletion: found.get("deletion") ?? null,
+    deletion,
+    deletionCovers,
     dataExport: found.get("dataExport") ?? null,
     sensitive,
     envKeys: env,
+    browserSecrets,
+    serviceRoleInBrowser,
+    unlistedEnv,
+    previewAddresses,
+    sql,
   };
 }
