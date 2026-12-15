@@ -102,7 +102,7 @@ const CONFIG_FILE = /\.config\./i;
 
 // Comments are blanked so a mention in a comment does not count. Line breaks are
 // kept so line numbers stay true. One pass, so odd input cannot stall it.
-function stripComments(source) {
+export function stripComments(source) {
   let out = "";
   let from = 0;
   for (;;) {
@@ -128,6 +128,9 @@ function searchSources(files, read) {
   const browserSecretReads = new Map();
   const serviceRoleInBrowser = [];
   const previewAddresses = [];
+  const pages = { openGraph: null, canonical: null, noindex: null, headers: null };
+  const dataFolders = new Map();
+  let databaseLiteral = null;
   let sourceCount = 0;
   for (const rel of files.filter(isSource)) {
     const raw = read(rel);
@@ -135,6 +138,17 @@ function searchSources(files, read) {
     sourceCount++;
     const code = stripComments(raw);
     const isConfig = CONFIG_FILE.test(path.posix.basename(rel));
+    const place = (match) => (match ? { path: rel, line: lineAt(code, match.index) } : null);
+    pages.openGraph ??= place(OPEN_GRAPH.exec(code));
+    pages.canonical ??= place(CANONICAL.exec(code));
+    pages.noindex ??= place(NOINDEX.exec(code));
+    if (NEXT_CONFIG.test(path.posix.basename(rel)) || MIDDLEWARE.test(rel)) {
+      pages.headers ??= place(HEADER_NAMES.exec(code) ?? (NEXT_CONFIG.test(path.posix.basename(rel)) ? HEADERS_FUNCTION.exec(code) : null));
+    }
+    for (const { folder, line } of localDataFolders(code)) {
+      if (!dataFolders.has(folder) && dataFolders.size < MAX_PER_KIND) dataFolders.set(folder, { path: rel, line });
+    }
+    databaseLiteral ??= place(DATABASE_LITERAL.exec(code));
     for (const match of code.matchAll(ENV_READ)) {
       const name = match[1] ?? match[2];
       if (name.length > MAX_KEY_LENGTH || inString(code, match.index)) continue;
@@ -164,7 +178,17 @@ function searchSources(files, read) {
       }
     }
   }
-  return { found, sourceCount, envReads, browserSecretReads, serviceRoleInBrowser, previewAddresses };
+  return {
+    found,
+    sourceCount,
+    envReads,
+    browserSecretReads,
+    serviceRoleInBrowser,
+    previewAddresses,
+    pages,
+    dataFolders,
+    databaseLiteral,
+  };
 }
 
 /** package.json as {state, deps: Map of name to line number or null}. */
@@ -230,6 +254,133 @@ export function envKeys(text) {
   return keys;
 }
 
+// ---- what a job never commits, and where code keeps local data ----------------
+
+const ENV_FILE = /^\.env(?:\..+)?$/i;
+const ENV_EXAMPLE = /\.(?:example|sample|template)$/i;
+const DATABASE_FILE = /\.(?:db|db-journal|db-wal|db-shm)$|\.sqlite[^/]*$/i;
+
+/** "an env file", "a database file" or null, from the file's name alone. */
+export function keptOutKind(rel) {
+  const name = rel.split("/").at(-1);
+  if (ENV_FILE.test(name) && !ENV_EXAMPLE.test(name)) return "an env file";
+  if (DATABASE_FILE.test(name)) return "a database file";
+  return null;
+}
+
+// A statement that writes files, or names where data is kept. Best effort: a
+// folder named some other way is not seen, and the ignore-file line is the net.
+const WRITES = /\b(?:writeFile(?:Sync)?|appendFile(?:Sync)?|mkdir(?:Sync)?|createWriteStream|Database)\s*\(|\bopen(?:Sync)?\s*\([^)\n]*["'`][wa]x?\+?["'`]/;
+const DATA_DIR = /data_?dir/i;
+const MKDIR_FIRST = /\bmkdir(?:Sync)?\s*\(\s*(["'`])([^"'`\n]*)\1/g;
+const JOIN_CALL = /\b(?:join|resolve)\s*\(/g;
+const LITERAL = /(["'`])((?:(?!\1)[^\\\n])*)\1/g;
+const NOT_FOLDERS = new Set(["utf8", "utf-8", "ascii", "base64", "base64url", "hex", "latin1", "binary", "ucs2", "utf16le"]);
+const PLAIN_FOLDER = /^[A-Za-z0-9_-]{2,40}$/;
+const hasExtension = (part) => /^\.?[^.]+\.[A-Za-z0-9]{1,8}$/.test(part) || /^[^.].*\.[A-Za-z0-9]{1,8}$/.test(part);
+
+/** The folder a path literal names (its file part dropped), or null when it names none here. */
+function folderOf(text) {
+  if (!text || text.length > 80 || /\$\{|:\/\/|\s|\.\.|^[/\\]|^[A-Za-z]:/.test(text)) return null;
+  const parts = text.replace(/^\.\//, "").split("/").filter(Boolean);
+  if (parts.length && hasExtension(parts.at(-1))) parts.pop();
+  if (!parts.length || parts.some((part) => part === ".")) return null;
+  return parts.join("/");
+}
+
+/** The arguments of the call whose "(" ends at `from`, as text, split at top-level commas. */
+function callArguments(code, from) {
+  const args = [];
+  let depth = 0;
+  let current = "";
+  let quote = null;
+  for (let at = from; at < code.length && at < from + 400; at += 1) {
+    const char = code[at];
+    if (quote) {
+      if (char === "\\") {
+        current += char + (code[at + 1] ?? "");
+        at += 1;
+        continue;
+      }
+      if (char === quote) quote = null;
+    } else if ("\"'`".includes(char)) quote = char;
+    else if ("([{".includes(char)) depth += 1;
+    else if (")]}".includes(char)) {
+      if (depth === 0) return [...args, current.trim()];
+      depth -= 1;
+    } else if (char === "," && depth === 0) {
+      args.push(current.trim());
+      current = "";
+      continue;
+    } else if (char === "\n") break;
+    current += char;
+  }
+  return null;
+}
+
+/**
+ * Folders the code names as where it writes local data, with their line: a path in a
+ * statement that writes files, the literal parts of a join or resolve there, the first
+ * argument of a mkdir, or the default of a setting named like DATA_DIR.
+ */
+export function localDataFolders(code) {
+  const found = new Map();
+  const add = (folder, line) => {
+    if (folder && !found.has(folder) && found.size < MAX_PER_KIND) found.set(folder, line);
+  };
+  code.split("\n").forEach((text, i) => {
+    const line = i + 1;
+    const dataDir = DATA_DIR.test(text);
+    if (!dataDir && !WRITES.test(text)) return;
+    const inCalls = new Set();
+    for (const match of text.matchAll(JOIN_CALL)) {
+      const args = callArguments(text, match.index + match[0].length);
+      if (!args) continue;
+      const literal = (arg) => /^(["'`])((?:(?!\1)[^\\])*)\1$/.exec(arg)?.[2];
+      const first = args.findIndex((arg) => literal(arg) !== undefined);
+      if (first < 0) continue;
+      const parts = [];
+      for (const arg of args.slice(first)) {
+        const value = literal(arg);
+        if (value === undefined) break;
+        inCalls.add(value);
+        parts.push(value);
+      }
+      add(folderOf(parts.join("/")), line);
+    }
+    for (const match of text.matchAll(MKDIR_FIRST)) {
+      if (PLAIN_FOLDER.test(match[2])) add(match[2], line);
+    }
+    for (const match of text.matchAll(LITERAL)) {
+      const value = match[2];
+      if (inCalls.has(value) || NOT_FOLDERS.has(value.toLowerCase())) continue;
+      if (value.includes("/") || value.startsWith(".")) add(folderOf(value), line);
+      else if (dataDir && PLAIN_FOLDER.test(value) && !/^[A-Z0-9_]+$/.test(value)) add(value, line);
+    }
+  });
+  return [...found].map(([folder, line]) => ({ folder, line }));
+}
+
+/** Whether `rel` lies inside `folder`, compared as the helper compares paths. */
+export const isInsideFolder = (rel, folder) => rel.toLowerCase().startsWith(`${folder.toLowerCase()}/`);
+
+// Whether the ignore files cover a path is put to git itself (git check-ignore), by the caller: this module
+// starts no program. Probes are path names only; a folder is probed by a name inside it.
+export const PROBE = "vladz-probe";
+
+// ---- a web app's pages ---------------------------------------------------------
+
+const OPEN_GRAPH = /\bopenGraph\b|["'`]og:[a-z]/;
+const CANONICAL = /\bcanonical\b/;
+const NOINDEX = /\brobots\s*:\s*\{[^}]*\bindex\s*:\s*false\b|\bnoindex\b/i;
+const NEXT_CONFIG = /^next\.config\.(?:js|mjs|cjs|ts|mts)$/;
+const MIDDLEWARE = /^(?:src\/)?(?:middleware|proxy)\.(?:js|mjs|ts)$/;
+const HEADERS_FUNCTION = /\bheaders\s*\(/;
+const HEADER_NAMES = /Content-Security-Policy|X-Frame-Options|X-Content-Type-Options|Strict-Transport-Security|Referrer-Policy|Permissions-Policy/i;
+const ROBOTS_FILES = ["app/robots.ts", "app/robots.js", "src/app/robots.ts", "src/app/robots.js", "app/robots.txt", "src/app/robots.txt", "public/robots.txt"];
+const SITEMAP_FILES = ["app/sitemap.ts", "app/sitemap.js", "src/app/sitemap.ts", "src/app/sitemap.js", "app/sitemap.xml", "src/app/sitemap.xml", "public/sitemap.xml"];
+const DATABASE_LITERAL = /["'`][^"'`\n]*\.(?:db|sqlite\d?)["'`]/;
+
 const DEPLOY_FILES = [
   ["vercel", ["vercel.json"]],
   ["netlify", ["netlify.toml"]],
@@ -278,8 +429,10 @@ function findPages(files) {
 /**
  * @param {{files: string[], dirs: Set<string>}} listing
  * @param {(rel: string) => string | null} read
+ * @param {{ignored?: (paths: string[]) => Set<string> | null}} [options] `ignored` answers which of these
+ *   path names the repo's ignore rules cover (git check-ignore, run by the caller), or null if it cannot
  */
-export function detect(listing, read) {
+export function detect(listing, read, { ignored } = {}) {
   const files = new Set(listing.files);
   const hasFile = (rel) => files.has(rel);
   const exists = (rel) => files.has(rel) || listing.dirs.has(rel);
@@ -294,10 +447,8 @@ export function detect(listing, read) {
       if (env.length < MAX_ENV_KEYS && !env.some((seen) => seen.name === key.name)) env.push({ ...key, path: file });
     }
   }
-  const { found, sourceCount, envReads, browserSecretReads, serviceRoleInBrowser, previewAddresses } = searchSources(
-    listing.files,
-    read,
-  );
+  const { found, sourceCount, envReads, browserSecretReads, serviceRoleInBrowser, previewAddresses, pages: seenPages, dataFolders, databaseLiteral } =
+    searchSources(listing.files, read);
   const sql = readSupabaseSql(listing.files, read);
 
   /** The first listed dependency among `names`, as {provider, path, line}. */
@@ -420,6 +571,48 @@ export function detect(listing, read) {
   const fileRemoval = found.has("storageUse") ? ["remove from storage", found.has("storageRemove")] : null;
   const deletionCovers = deletion ? { signInDelete, cancel, fileRemoval } : null;
 
+  // A web app's pages: each signal on its own. Only file names and places leave here.
+  let pagesState = null;
+  if (platform === "web") {
+    const { openGraph, canonical, noindex } = seenPages;
+    let { headers } = seenPages;
+    const inHtml = hasFile("index.html") && (!openGraph || !canonical || !noindex) ? read("index.html") : null;
+    const html = (re) => (inHtml !== null && re.test(inHtml) ? { path: "index.html", line: null } : null);
+    if (!headers && hasFile("vercel.json")) headers = /"headers"\s*:/.test(read("vercel.json") ?? "") ? { path: "vercel.json", line: null } : null;
+    pagesState = {
+      openGraph: openGraph ?? html(/property=["']og:/i),
+      canonical: canonical ?? html(/rel=["']canonical["']/i),
+      noindex: noindex ?? (inHtml !== null && NOINDEX.test(inHtml) ? { path: "index.html", line: lineAt(inHtml, NOINDEX.exec(inHtml).index) } : null),
+      robots: file("robots", ...ROBOTS_FILES),
+      sitemap: file("sitemap", ...SITEMAP_FILES),
+      headers,
+    };
+  }
+
+  // The ignore file, for what the code keeps locally: env files, database files, data folders.
+  const needsEnv = envReads.size > 0 || env.length > 0 || listing.files.some((rel) => keptOutKind(rel) === "an env file");
+  const needsDatabase =
+    ["sqlite", "turso"].includes(persistence?.provider) ||
+    databaseLiteral !== null ||
+    listing.files.some((rel) => keptOutKind(rel) === "a database file");
+  let ignoreState = null;
+  if (needsEnv || needsDatabase || dataFolders.size) {
+    const probes = [
+      ...(needsEnv ? [".env"] : []),
+      ...(needsDatabase ? ["app.db", "app.sqlite"] : []),
+      ...[...dataFolders.keys()].map((folder) => `${folder}/${PROBE}`),
+    ];
+    // A Set of the probes git ignores, or null when git could not answer here.
+    const answer = typeof ignored === "function" ? ignored(probes) : null;
+    const covers = (rel) => (answer ? answer.has(rel) : null);
+    ignoreState = {
+      checked: answer !== null,
+      env: needsEnv ? covers(".env") : undefined,
+      database: needsDatabase ? (answer ? covers("app.db") && covers("app.sqlite") : null) : undefined,
+      folders: [...dataFolders].map(([folder, at]) => ({ folder, ...at, covered: covers(`${folder}/${PROBE}`) })),
+    };
+  }
+
   return {
     packageState: pkg.state,
     sourceCount,
@@ -445,5 +638,7 @@ export function detect(listing, read) {
     unlistedEnv,
     previewAddresses,
     sql,
+    pages: pagesState,
+    ignore: ignoreState,
   };
 }

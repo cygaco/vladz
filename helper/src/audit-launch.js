@@ -63,6 +63,64 @@ export function launchLines(s) {
   return out;
 }
 
+const NOT_SEEN = "check: not found in the files I read: ";
+
+/**
+ * A web app's pages, each signal on its own line: places to check, never a proven
+ * fault, and no score changes. Only fixed text, paths and line numbers.
+ */
+export function pageLines(s) {
+  const p = s.pages;
+  if (!p) return [];
+  const out = [];
+  const missing = (dimension, what) => out.push({ dimension, signal: NOT_SEEN + what, path: null, line: null });
+  if (!p.openGraph) missing("funnel", "Open Graph tags (og:title, og:description, og:image), which shape how a shared link looks");
+  if (!p.canonical) missing("funnel", "a canonical address for the pages");
+  if (!p.robots) missing("funnel", "a robots file (app/robots.ts or public/robots.txt)");
+  if (!p.sitemap) missing("funnel", "a sitemap (app/sitemap.ts or public/sitemap.xml)");
+  if (!p.headers) {
+    missing(
+      "security",
+      "security headers set in the framework's config (headers() in next.config, headers in vercel.json, or a middleware that sets them)",
+    );
+  }
+  if (p.noindex) {
+    out.push({
+      dimension: "funnel",
+      signal: "check: a page here asks search engines not to index it (noindex); a public page should not",
+      path: p.noindex.path,
+      line: p.noindex.line,
+    });
+  }
+  return out;
+}
+
+/** What the ignore file was not seen to cover: env files, database files, local data folders. */
+export function ignoreLines(s) {
+  const g = s.ignore;
+  if (!g) return [];
+  const out = [];
+  const entry = "an ignore entry (.gitignore) for ";
+  // Where git could not answer, the line says so: never silence.
+  const lead = g.checked ? NOT_SEEN + entry : "check: could not check, because git could not answer in this folder, whether there is an ignore entry (.gitignore) for ";
+  if (g.env === false || (g.env === null && !g.checked)) {
+    out.push({ dimension: "security", signal: `${lead}env files (.env, .env.*)`, path: null, line: null });
+  }
+  if (g.database === false || (g.database === null && !g.checked)) {
+    out.push({ dimension: "security", signal: `${lead}database files (*.db, *.sqlite)`, path: null, line: null });
+  }
+  for (const item of g.folders) {
+    if (item.covered) continue;
+    out.push({
+      dimension: "security",
+      signal: `${lead}${item.folder}/, a folder the code writes local data to`,
+      path: item.path,
+      line: item.line,
+    });
+  }
+  return out;
+}
+
 /** What the account deletion was not seen doing, as texts for the privacy gaps. */
 export function deletionGaps(s) {
   const covers = s.deletionCovers;

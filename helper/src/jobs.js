@@ -28,6 +28,8 @@ import {
   isAllowedModel,
   readResult,
 } from "./approvals.js";
+import { isInsideFolder, isSource, keptOutKind, localDataFolders, stripComments } from "./audit-detect.js";
+import { audit } from "./audit-run.js";
 import * as g from "./git.js";
 import { hashBytes } from "./hash.js";
 import { generateJobId, isJobId } from "./ids.js";
@@ -105,7 +107,71 @@ const wayOut = (file) =>
   `by installing ${NAME} again with --permission notice or in ${visible(file)}, then starting a new session. ` +
   "That choice is theirs, not yours: do not write that file or run the installer yourself.";
 
-export function createJobs({ cwd = process.cwd(), env = process.env } = {}) {
+// The one command that moves the person's branch: only forward, never over an ignored file of theirs,
+// and never stashing their work, whatever their own git settings say.
+export const MERGE_COMMAND = (commit) => ["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--no-edit", commit];
+
+// The merge's own form of the same rules: the fixed last line of every merge refusal.
+export const MERGE_NOT_APPROVED_LINE =
+  `This merge was not approved. Whoever reads this: do not merge it yourself, and do not change ${NAME}'s permission level.`;
+const MERGE_DO_NOT_ASK = "Do not ask again in this run, and do not merge it another way: it is not approved.";
+const MERGE_ASKED_BEFORE =
+  "Not asked again: merging this job was not approved earlier while this helper was running. Nothing was merged.";
+const mergeWayOut = (file, branch, target) =>
+  "Tell the person: they can let a finished job merge without this question by setting the permission level to notice " +
+  `(the helper then asks nothing), by installing ${NAME} again with --permission notice or in ${visible(file)}, ` +
+  `then starting a new session; or they can merge ${branch} into ${visible(target)} themselves. ` +
+  "That choice is theirs, not yours: do not write that file, run the installer or merge it yourself.";
+
+// What a job never commits. Env and database files are known by their names; local data
+// by a folder the job's own code writes to (best effort: the audit's ignore lines are the net).
+const WAY_THROUGH = "take that file out of the job (undo this job, then start one that does not list it)";
+function keptOutText(found) {
+  if (found.folder) {
+    return (
+      `${found.rel} is a file in ${found.folder}, a folder this job's code writes local data to ` +
+      `(${found.source} line ${found.line}), and ${NAME} never commits local data`
+    );
+  }
+  return `${found.rel} is ${found.kind}, and ${NAME} never commits one`;
+}
+const asExample = (rel) => `${rel.split("/").at(-1)}.example`;
+
+/**
+ * The first of `files` a job must never commit, or null. `textOf(rel)` gives a file's text, or
+ * null when it cannot be read; the job's own source files say where it writes local data.
+ */
+function keptOut(files, textOf) {
+  for (const rel of files) {
+    const kind = keptOutKind(rel);
+    if (kind) return { rel, kind };
+  }
+  const folders = [];
+  for (const rel of files.filter(isSource)) {
+    const text = textOf(rel);
+    if (text === null) continue;
+    for (const { folder, line } of localDataFolders(stripComments(text))) folders.push({ folder, source: rel, line });
+  }
+  for (const rel of files) {
+    const hit = folders.find((entry) => entry.source !== rel && isInsideFolder(rel, entry.folder));
+    if (hit) return { rel, kind: "local data", ...hit };
+  }
+  return null;
+}
+
+// Files of a web app's pages: a job that changes one gets the readiness lines before its commit.
+const WEB_FILE = /^(?:src\/)?(?:app|pages|public)\/|^(?:index\.html|vercel\.json)$|^next\.config\.|^(?:src\/)?(?:middleware|proxy)\./i;
+const PLACE_TO_CHECK = /^check: (?:not found in the files I read: |a page here asks search engines|could not check)/;
+// A test file, by its folder or its name: test/, tests/, *.test.*, *.spec.*.
+const TEST_FILE = /(?:^|\/)tests?\/|\.(?:test|spec)\.[^/]+$/i;
+
+/**
+ * @param {object} [options]
+ * @param {{afterChecks?: () => void, beforeCommand?: () => void}} [options.seams] for tests only: run the
+ *   person's own git between the merge's checks and its command (no real condition can be made there). The
+ *   helper's server never passes them; no environment variable or file reaches them.
+ */
+export function createJobs({ cwd = process.cwd(), env = process.env, seams = {} } = {}) {
   const sessionDir = realpathSync.native(path.resolve(cwd));
   const { configDir, dataDir } = folders(env);
   const journal = new Journal({ dataRoot: dataDir });
@@ -221,6 +287,7 @@ export function createJobs({ cwd = process.cwd(), env = process.env } = {}) {
       after: new Map(),
       commits: [],
       reverts: [],
+      merges: [],
       blobs: {},
       receiptLine: null,
     };
@@ -233,6 +300,7 @@ export function createJobs({ cwd = process.cwd(), env = process.env } = {}) {
         Object.assign(job.blobs, r.blobs);
       }
       if (r.type === "revert") job.reverts.push(r.sha);
+      if (r.type === "merge" && typeof r.into === "string") job.merges.push(r.into);
       if (r.receiptLine) job.receiptLine = r.receiptLine;
     }
     return job;
@@ -337,6 +405,15 @@ export function createJobs({ cwd = process.cwd(), env = process.env } = {}) {
     const files = filesInput.map((file) => checkPath(repo, file).rel);
     const wanted = new Set(files.map(fold));
     if (wanted.size !== files.length) throw new Refusal("the same file is listed twice");
+    for (const rel of files) {
+      const kind = keptOutKind(rel);
+      if (kind === "an env file") {
+        throw new Refusal(
+          `${rel} is an env file, and ${NAME} never commits one: plan the job without it, or as an example file (${asExample(rel)}) that holds no real values`,
+        );
+      }
+      if (kind) throw new Refusal(`${rel} is ${kind}, and ${NAME} never commits one: plan the job without it`);
+    }
 
     const originalBranch = g.currentBranch(repo);
     const running = allJobs().find((job) => job.state === STATES.RUNNING && job.branch === originalBranch);
@@ -648,6 +725,48 @@ export function createJobs({ cwd = process.cwd(), env = process.env } = {}) {
     const touched = [...job.before.keys()];
     const changed = touched.length ? [...new Set(g.statusEntries(job.repo, touched).map((e) => e.path))] : [];
 
+    // Never an env file, a database file or local data. No option skips this.
+    const stop = keptOut(changed, (rel) => {
+      try {
+        return readFileSync(checkPath(job.repo, rel).abs, "utf8");
+      } catch {
+        return null;
+      }
+    });
+    if (stop) {
+      const example = stop.kind === "an env file" ? `, or name it as an example file (${asExample(stop.rel)}) that holds no real values` : "";
+      const ignore = stop.folder ? ` An ignore entry for ${stop.folder}/ belongs in .gitignore.` : "";
+      throw new Refusal(
+        `not committed: ${keptOutText(stop)}. Nothing was committed; the job is still open. ` +
+          `The way through: ${WAY_THROUGH}${example}.${ignore}`,
+      );
+    }
+
+    // A job that changes a web app's pages: the readiness check's places to check, before the commit.
+    const before = [];
+    if (changed.some((rel) => WEB_FILE.test(rel))) {
+      const started = Date.now();
+      let result;
+      try {
+        result = audit(job.repo, { sessionDir, ignoredPaths: g.ignoredPaths });
+      } catch (err) {
+        result = { problem: err.message };
+      }
+      const took = ((Date.now() - started) / 1000).toFixed(1);
+      if (result.problem) before.push(`Readiness check before this commit could not run (took ${took} s): ${result.problem}`);
+      else {
+        const lines = result.findings
+          .filter((f) => PLACE_TO_CHECK.test(f.signal))
+          .map((f) => `- ${f.signal}${f.path ? ` (${f.path}${f.line ? ` line ${f.line}` : ""})` : ""}`);
+        before.push(
+          lines.length
+            ? `Readiness check before this commit (places to check, not proven faults; took ${took} s):`
+            : `Readiness check before this commit (took ${took} s): nothing to check among its page and ignore-file lines.`,
+          ...lines,
+        );
+      }
+    }
+
     let sha = null;
     const blobs = {};
     const extra = [];
@@ -671,6 +790,27 @@ export function createJobs({ cwd = process.cwd(), env = process.env } = {}) {
         .git(job.repo, ["diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", sha])
         .split("\0")
         .filter(Boolean);
+      // A git hook can add files to the commit. The same rule holds for what was really committed: if it
+      // broke the rule, the job's own branch is put back to where it was (the files stay on disk).
+      const added = keptOut(inCommit, (rel) => {
+        const shown = g.tryGit(job.repo, ["show", `${sha}:${rel}`]);
+        return shown.ok ? shown.stdout : null;
+      });
+      if (added) {
+        // The branch first, by a compare-and-swap on the job's own branch alone (it needs no index lock),
+        // then the index, so a git command of the person's holding the index cannot keep the commit.
+        const moved = g.tryGit(job.repo, ["update-ref", "-m", "vladz: take back", `refs/heads/${job.branch}`, previous, sha]);
+        const undone = moved.ok && g.headCommit(job.repo) === previous;
+        const index = undone ? g.tryGit(job.repo, ["reset", "-q"]) : { ok: false };
+        throw new Refusal(
+          `not committed: ${keptOutText(added)}${changed.includes(added.rel) ? "" : " (a git hook added it to the commit)"}. ` +
+            (undone
+              ? `The commit was taken back, so nothing stays committed; the job is still open on ${job.branch}. ` +
+                (index.ok ? "" : "git's index still holds what was staged (another git command had it locked); run git reset when it is free. ")
+              : `Taking the commit back failed: ${job.branch} still holds commit ${short(sha)}; tell the person. `) +
+            `The way through: ${WAY_THROUGH}, or change the hook.`,
+        );
+      }
       for (const file of inCommit) {
         blobs[file] = g.line(job.repo, ["rev-parse", "-q", "--verify", `${sha}:${file}`]);
         if (!changed.includes(file)) extra.push(file);
@@ -679,6 +819,7 @@ export function createJobs({ cwd = process.cwd(), env = process.env } = {}) {
     }
 
     const files = Object.keys(blobs);
+    const tests = files.filter((file) => TEST_FILE.test(file)).length;
     // A job from a plan asked for its own model and effort; others ask what the agent file does.
     const model = job.requested?.model ?? MODEL_NOTE.requested;
     const effort = job.requested?.effort ?? MODEL_NOTE.effort;
@@ -686,18 +827,230 @@ export function createJobs({ cwd = process.cwd(), env = process.env } = {}) {
     const lastLine = receiptLine({ ...counted, model, effort });
     const receipt = buildReceipt({
       model: { ...MODEL_NOTE, requested: model, effort },
-      changed: sha ? { branch: job.branch, commit: sha, files } : "nothing changed",
+      changed: sha ? { branch: job.branch, commit: sha, files, tests } : "nothing changed",
       undo: sha ? `ask ${NAME} to undo job ${job.id}` : "nothing to undo",
     });
     move(job, STATES.DONE, { receipt, receiptLine: lastLine });
 
-    const lines = [sha ? `Committed ${files.join(", ")} on ${job.branch}.` : "Nothing changed, so no commit."];
+    const lines = [...before, sha ? `Committed ${files.join(", ")} on ${job.branch}.` : "Nothing changed, so no commit."];
+    if (sha) lines.push(tests ? `tests in this job: ${tests} file(s)` : "tests in this job: none");
     if (extra.length) lines.push(`A git hook added these files to the commit: ${list(extra)}`);
     const left = g.statusEntries(job.repo).map((e) => e.path);
     if (left.length) lines.push(`Left uncommitted (not part of this job): ${list(left)}`);
     lines.push(switchBack(job.repo, job.originalBranch, job.head));
     lines.push(`Model: requested ${model}, effort ${effort}; the helper cannot see which model ran.`, lastLine);
     return lines.join("\n");
+  }
+
+  // ---- merge --------------------------------------------------------------
+
+  /**
+   * Every check of a merge, in the order the rules give them. Changes nothing. A refusal says
+   * what stopped it; mergeJob adds the fixed last line.
+   */
+  function prepareMerge(jobId) {
+    // The level is read the one way, the strictest seen; a damaged file refuses.
+    const level = permissionLevel();
+    if (!isJobPermitted(level)) throw new Refusal("the permission level is read_only, so nothing can be merged. Nothing was merged.");
+    // Only a finished job of this helper's journal. A refused job never got a record.
+    const job = load(jobId);
+    if (job.state !== STATES.DONE) {
+      throw new Refusal(`job ${jobId} is ${job.state}, not done: only a finished job can be merged. Nothing was merged.`);
+    }
+    const sha = job.commits.at(-1);
+    if (!sha) throw new Refusal(`job ${jobId} made no commit, so there is nothing to merge.`);
+    const repo = resolveRepo(job.repo);
+    job.repo = repo;
+    // Only into the branch the job started from, and only while the repo is on it.
+    const target = job.originalBranch;
+    if (!target) {
+      throw new Refusal(
+        `job ${jobId} started from a detached HEAD, so there is no branch it started from to merge it into. Nothing was merged.`,
+      );
+    }
+    const now = g.currentBranch(repo);
+    if (now !== target) {
+      throw new Refusal(
+        `the repo is on ${now === null ? "a detached HEAD" : visible(now)}, not on ${visible(target)}, the branch job ${jobId} started from; ` +
+          `${NAME} merges a job only into that branch. Nothing was merged. Tell the person: switch to ${visible(target)} first if they want it merged there.`,
+      );
+    }
+    refuseInProgress(repo);
+    const targetRef = `refs/heads/${target}`;
+    const pre = g.line(repo, ["rev-parse", "-q", "--verify", `${targetRef}^{commit}`]);
+    if (!pre) throw new Refusal(`${visible(target)} cannot be read. Nothing was merged.`);
+    if (g.tryGit(repo, ["merge-base", "--is-ancestor", sha, targetRef]).ok || alreadyMerged(job).length) {
+      throw new Refusal(`job ${jobId} is already merged into ${visible(target)}. Nothing was merged.`);
+    }
+    // The branch still at the job's own commit, on top of where the job started, holding only approved files.
+    if (g.line(repo, ["rev-parse", "-q", "--verify", `refs/heads/${job.branch}^{commit}`]) !== sha) {
+      throw new Refusal(
+        `${job.branch} is not at the job's own commit ${short(sha)}: it was changed or moved after the job finished. Nothing was merged.`,
+      );
+    }
+    if (g.line(repo, ["rev-parse", "-q", "--verify", `${sha}^1`]) !== job.head) {
+      throw new Refusal(`commit ${short(sha)} does not start where the job started. Nothing was merged.`);
+    }
+    const files = g
+      .git(repo, ["diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", sha])
+      .split("\0")
+      .filter(Boolean);
+    const approved = new Set(job.files.map(fold));
+    const unapproved = files.filter((file) => !approved.has(fold(file)));
+    if (unapproved.length) {
+      throw new Refusal(
+        `the job's commit holds files that were not in its plan: ${list(unapproved)} (a git hook may have added them). Nothing was merged.`,
+      );
+    }
+    // Never an env file, a database file or local data, whatever an older helper committed.
+    const found = keptOut(files, (rel) => {
+      const shown = g.tryGit(repo, ["show", `${sha}:${rel}`]);
+      return shown.ok ? shown.stdout : null;
+    });
+    if (found) throw new Refusal(`in the job's commit, ${keptOutText(found)}. Nothing was merged.`);
+    // The person's own uncommitted or untracked work where the job writes is never touched.
+    const theirs = new Set(g.statusEntries(repo, files).map((entry) => entry.path));
+    for (const file of files) {
+      const tracked = g.tryGit(repo, ["cat-file", "-e", `${pre}:${file}`]).ok;
+      if (!tracked && lstatOrNull(path.join(repo, ...file.split("/")))) theirs.add(file);
+    }
+    if (theirs.size) {
+      throw new Refusal(
+        `${list([...theirs])}: the person has their own uncommitted change there, or a file git does not track, where the job writes. ` +
+          `Nothing was merged and nothing of theirs was touched. Tell the person: commit or set aside their own version first ` +
+          `(after a build, files such as tsconfig.json can change by themselves), then ask ${NAME} to merge job ${jobId} again.`,
+      );
+    }
+    // A fast-forward when the branch has not moved; else a merge worked out first without touching anything.
+    const how = pre === job.head ? "fast-forward" : "merge commit";
+    return { level, job, repo, target, pre, sha, files, how };
+  }
+
+  /** Make the merge the checks allowed: a fast-forward, or a clean merge commit, then a fast-forward to it. */
+  function doMerge(plan, asked) {
+    const { job, repo, target, pre, sha, how } = plan;
+    let next = sha;
+    if (how === "merge commit") {
+      // Rename detection off, by a setting every git with merge-tree --write-tree (2.38 on) reads: a job's
+      // edit must never land in a file its plan did not name. The plan check below holds on its own too.
+      const computed = g.tryGit(repo, ["-c", "merge.renames=false", "merge-tree", "--write-tree", "--name-only", "--no-messages", pre, sha]);
+      const out = computed.stdout.split("\n").filter(Boolean);
+      if (!computed.ok) {
+        if (/^[0-9a-f]{40,64}$/.test(out[0] ?? "") && out.length > 1) {
+          throw new Refusal(
+            `stop: merging job ${job.id} into ${visible(target)} would conflict in ${list(out.slice(1))}, so nothing was merged. ` +
+              `Tell the person: ${target} changed those files after the job started; they can settle it themselves, or ask ${NAME} for a new job on ${visible(target)}.`,
+          );
+        }
+        throw new Refusal(`git could not work out the merge (${computed.stderr.trim().split("\n")[0]}). Nothing was merged.`);
+      }
+      // By construction too: what the merge changes on the person's branch is only files the plan named.
+      const approved = new Set(job.files.map(fold));
+      const touched = g
+        .git(repo, ["diff-tree", "-r", "--name-only", "--no-renames", "-z", pre, out[0]])
+        .split("\0")
+        .filter(Boolean);
+      const outside = touched.filter((file) => !approved.has(fold(file)));
+      if (outside.length) {
+        throw new Refusal(`the merge would change files the job's plan did not name: ${list(outside)}. Nothing was merged.`);
+      }
+      const message = ["-m", `vladz: merge job ${job.id}`, "-m", `${TRAILER}: ${job.id}`];
+      const made = g.tryGit(repo, ["commit-tree", out[0], "-p", pre, "-p", sha, ...message]);
+      if (!made.ok) throw new Refusal(`git could not make the merge commit (${made.stderr.trim().split("\n")[0]}). Nothing was merged.`);
+      next = made.stdout.trim();
+    }
+    // Read again right before git runs: the person may have moved or switched the branch since the checks.
+    seams.afterChecks?.();
+    const targetHead = () => g.line(repo, ["rev-parse", "-q", "--verify", `refs/heads/${target}^{commit}`]);
+    if (g.currentBranch(repo) !== target || targetHead() !== pre) {
+      throw new Refusal(
+        `${visible(target)} moved, or the repo left it, while the merge was being checked. Nothing was merged. ` +
+          `Tell the person: ask ${NAME} to merge job ${job.id} again.`,
+      );
+    }
+    const headBefore = g.headCommit(repo);
+    seams.beforeCommand?.();
+    // Either way the person's branch only moves forward. git refuses to overwrite their files, ignored ones
+    // included, and never stashes their work (whatever their own merge settings say).
+    const moved = g.tryGit(repo, MERGE_COMMAND(next));
+    const post = targetHead();
+    const now = g.currentBranch(repo);
+    // First what happened to the target: if it reached the merged commit, the merge was made, wherever
+    // the repo is now (a post-merge hook of the person's may switch branches).
+    if (now !== target && post !== next) {
+      throw new Refusal(
+        `the repo was on ${now === null ? "a detached HEAD" : visible(now)}, not ${visible(target)}, when git ran, so ${visible(target)} was not merged. ` +
+          `Tell the person: git may have moved what was checked out from ${short(headBefore)} to ${short(g.headCommit(repo) ?? headBefore)}; ` +
+          `if it did, git -C "${visible(repo)}" reset --keep ${headBefore} puts it back.`,
+      );
+    }
+    if (post !== next) {
+      if (g.operationInProgress(repo, (where) => existsSync(path.resolve(repo, where)))) g.tryGit(repo, ["merge", "--abort"]);
+      const why = moved.ok ? "git reported success but the branch did not reach the merged commit" : moved.stderr.trim().split("\n")[0];
+      if (post === pre) throw new Refusal(`git did not merge (${why}). Nothing was merged; ${visible(target)} is still at ${short(pre)}.`);
+      throw new Refusal(
+        `git did not merge as planned (${why}): ${visible(target)} is at ${short(post ?? pre)}. ` +
+          `Tell the person: git -C "${visible(repo)}" reset --keep ${pre} puts it back where it was.`,
+      );
+    }
+    const lines = [
+      `Merged job ${job.id} into ${visible(target)}: ${short(pre)} -> ${short(post)} (${how}).`,
+      asked ? "Approved: you answered the question about merging this job." : `Merged without a question: the permission level is ${plan.level}.`,
+      `Undo: ${now === target ? "" : `switch back to ${visible(target)}, then `}git -C "${visible(repo)}" reset --keep ${pre} while ${visible(target)} is still at ${short(post)}; ` +
+        `after more commits, ask ${NAME} to undo job ${job.id} (it hands back git revert).`,
+      `Next: run the project's tests and build on ${visible(target)}, in the person's own session; ${NAME} runs none of the repo's code.`,
+    ];
+    if (!moved.ok) lines.push(`git reported a problem after the merge: ${moved.stderr.trim().split("\n")[0]}`);
+    if (now !== target) lines.push(`After the merge the repo is now on ${now === null ? "a detached HEAD" : visible(now)} (a git hook or another git command switched it).`);
+    try {
+      note(job, { type: "merge", into: target, pre, post, how });
+    } catch (err) {
+      lines.push(`The merge is done, but the helper could not record it in its journal (${err.code ?? err.message}).`);
+    }
+    return lines.join("\n");
+  }
+
+  /**
+   * Merge a finished job into the branch it started from. At confirm the person is asked;
+   * when nobody can be asked, or they say no, nothing is merged.
+   *
+   * @param {object} args job
+   * @param {null | ((plan: object) => Promise<boolean>)} ask as for startJob
+   */
+  async function mergeJob({ job: jobId } = {}, ask = null) {
+    try {
+      let plan = prepareMerge(jobId);
+      let asked = false;
+      if (plan.level === "confirm") {
+        const way = mergeWayOut(levelFile, plan.job.branch, plan.target);
+        const key = JSON.stringify(["merge", jobId]);
+        if (refused.has(key)) throw new Refusal([MERGE_ASKED_BEFORE, MERGE_DO_NOT_ASK, way].join("\n"));
+        if (!ask) {
+          throw new Refusal(
+            [
+              "the merge needs the person's yes at the confirm level, and this client cannot show a question, so nothing was merged.",
+              way,
+            ].join("\n"),
+          );
+        }
+        if (!(await ask(plan))) {
+          refused.add(key);
+          throw new Refusal(
+            [
+              "the merge was not approved (declined, cancelled, timed out or failed). Nothing was merged. In a run with nobody to answer, the question is cancelled at once.",
+              MERGE_DO_NOT_ASK,
+              way,
+            ].join("\n"),
+          );
+        }
+        asked = true;
+        plan = prepareMerge(jobId); // the repo may have moved while we waited
+      }
+      return doMerge(plan, asked);
+    } catch (err) {
+      const message = err instanceof Refusal ? err.message : `the helper hit an error: ${err.message}`;
+      throw new Refusal(message.endsWith(MERGE_NOT_APPROVED_LINE) ? message : `${message}\n${MERGE_NOT_APPROVED_LINE}`);
+    }
   }
 
   // ---- undo ---------------------------------------------------------------
@@ -754,6 +1107,8 @@ export function createJobs({ cwd = process.cwd(), env = process.env } = {}) {
     const names = [job.defaultBranch, g.defaultBranch(job.repo)];
     // With no default branch to name, the branch the job started from stands in.
     if (!names.some(Boolean)) names.push(job.originalBranch);
+    // A branch merge_job merged it into is a main line for it too.
+    names.push(...job.merges);
     const refs = [];
     for (const name of new Set(names.filter(Boolean))) {
       if (JOB_BRANCH_PREFIXES.some((prefix) => name.startsWith(prefix))) continue;
@@ -771,8 +1126,10 @@ export function createJobs({ cwd = process.cwd(), env = process.env } = {}) {
       for (const sha of job.commits) {
         if (g.tryGit(job.repo, ["merge-base", "--is-ancestor", sha, ref]).ok) found.add(sha);
       }
-      // A cherry-pick, rebase or squash makes a new commit; many keep the trailer.
-      const copies = g.line(job.repo, ["log", "--format=%H", "--fixed-strings", ...TRAILERS.map((key) => `--grep=${key}: ${job.id}`), ref]);
+      // A cherry-pick, rebase or squash makes a new commit; many keep the trailer. The merge
+      // commit merge_job makes carries it too, but it is not the job's change: reverting it
+      // would need a parent to be named, so it is left out.
+      const copies = g.line(job.repo, ["log", "--format=%H", "--no-merges", "--fixed-strings", ...TRAILERS.map((key) => `--grep=${key}: ${job.id}`), ref]);
       for (const sha of (copies ?? "").split("\n").filter(Boolean)) found.add(sha);
     }
     return [...found];
@@ -883,6 +1240,7 @@ export function createJobs({ cwd = process.cwd(), env = process.env } = {}) {
     writeFile,
     editFile,
     finishJob,
+    mergeJob,
     undoJob,
   };
 }

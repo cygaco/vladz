@@ -9,6 +9,7 @@ import { GUIDES } from "../src/audit-launch.js";
 import { audit as runAudit } from "../src/audit-run.js";
 import { createReader, listRepo, readInstallRecord } from "../src/audit-walk.js";
 import { DIMENSIONS, scoreReadiness } from "../src/audit-score.js";
+import * as gitModule from "../src/git.js";
 import { createServer } from "../src/mcp.js";
 import { readinessAudit as runTool, summaryLine } from "../src/readiness.js";
 import { isWellFormedReceiptEnvelope, MODEL_NOTE } from "../src/receipt.js";
@@ -840,4 +841,209 @@ test("text after ${ inside an ordinary quoted string is not read as an env name;
     linesFor(audit(dir), "check: env name ").map((f) => [f.signal.split(" ")[3], f.path, f.line]),
     [["REAL_TEMPLATE_NAME", "src/a.ts", 3]],
   );
+});
+
+// ---- a web app's pages and its ignore file: places to check (0.9.0) ----
+
+const PAGE_LINES = {
+  og: "check: not found in the files I read: Open Graph tags (og:title, og:description, og:image), which shape how a shared link looks",
+  canonical: "check: not found in the files I read: a canonical address for the pages",
+  robots: "check: not found in the files I read: a robots file (app/robots.ts or public/robots.txt)",
+  sitemap: "check: not found in the files I read: a sitemap (app/sitemap.ts or public/sitemap.xml)",
+  headers:
+    "check: not found in the files I read: security headers set in the framework's config (headers() in next.config, headers in vercel.json, or a middleware that sets them)",
+};
+const NOINDEX = "check: a page here asks search engines not to index it (noindex); a public page should not";
+const IGNORE = {
+  env: "check: not found in the files I read: an ignore entry (.gitignore) for env files (.env, .env.*)",
+  db: "check: not found in the files I read: an ignore entry (.gitignore) for database files (*.db, *.sqlite)",
+  folder: (name) => `check: not found in the files I read: an ignore entry (.gitignore) for ${name}/, a folder the code writes local data to`,
+};
+
+const bare = () =>
+  repoWith({
+    "package.json": pkg("next"),
+    "app/page.tsx": "export default function Home() { return <main>Hi</main>; }\n",
+  });
+
+const withAll = (variant) =>
+  repoWith({
+    "package.json": pkg("next"),
+    "app/page.tsx": "export default function Home() { return <main>Hi</main>; }\n",
+    "app/layout.tsx":
+      variant === "tags"
+        ? 'export default function L({ children }) { return <html><head><meta property="og:title" content="A" /><link rel="canonical" href="https://secret-host.example/" /></head><body>{children}</body></html>; }\n'
+        : 'export const metadata = { title: "A", openGraph: { title: "A" }, alternates: { canonical: "https://secret-host.example/" } };\n',
+    ...(variant === "tags"
+      ? { "public/robots.txt": "User-agent: *\n", "public/sitemap.xml": "<urlset/>\n", "vercel.json": '{ "headers": [] }\n' }
+      : {
+          "app/robots.ts": "export default function robots() { return { rules: [] }; }\n",
+          "app/sitemap.ts": "export default function sitemap() { return []; }\n",
+          "next.config.ts": 'export default { async headers() { return [{ source: "/(.*)", headers: [{ key: "Strict-Transport-Security", value: "max-age=12345" }] }]; } };\n',
+        }),
+  });
+
+test("a web app with none of the page signals gets each place to check on its own line", () => {
+  const found = signals(audit(bare()));
+  for (const line of Object.values(PAGE_LINES)) assert.ok(found.includes(line), line);
+  assert.ok(!found.includes(NOINDEX));
+});
+
+test("each page signal, in each of its accepted forms, takes its own line away", () => {
+  for (const variant of ["metadata", "tags"]) {
+    const found = signals(audit(withAll(variant)));
+    for (const line of Object.values(PAGE_LINES)) assert.ok(!found.includes(line), `${variant}: ${line}`);
+  }
+});
+
+test("a middleware that sets a security header counts as headers", () => {
+  const repo = repoWith({
+    "package.json": pkg("next"),
+    "app/page.tsx": "export default function Home() { return null; }\n",
+    "middleware.ts": 'export function middleware(req) { const res = next(); res.headers.set("X-Frame-Options", "DENY"); return res; }\n',
+  });
+  assert.ok(!signals(audit(repo)).includes(PAGE_LINES.headers));
+});
+
+test("the page lines carry no value from the files: no address and no header value", () => {
+  for (const variant of ["metadata", "tags"]) {
+    const text = readinessAudit({ repo: withAll(variant) });
+    assert.ok(!text.includes("secret-host.example"), text);
+    assert.ok(!text.includes("12345"), text);
+  }
+});
+
+test("a metadata export with no Open Graph, no canonical and noindex gives four lines and the noindex line", () => {
+  const repo = repoWith({
+    "package.json": pkg("next"),
+    "src/app/page.tsx": "export default function Home() { return null; }\n",
+    "src/app/layout.tsx": 'export const metadata = {\n  title: "Pantry",\n  description: "Jars",\n  robots: { index: false, follow: false },\n};\n',
+    "next.config.ts": 'export default { async headers() { return [{ source: "/(.*)", headers: [{ key: "X-Frame-Options", value: "DENY" }] }]; } };\n',
+  });
+  const result = audit(repo);
+  const found = signals(result);
+  for (const key of ["og", "canonical", "robots", "sitemap"]) assert.ok(found.includes(PAGE_LINES[key]), key);
+  assert.ok(!found.includes(PAGE_LINES.headers));
+  const noindex = result.findings.find((f) => f.signal === NOINDEX);
+  assert.deepEqual(noindex && { path: noindex.path, line: noindex.line }, { path: "src/app/layout.tsx", line: 4 });
+});
+
+test("a robots meta tag with noindex is found too", () => {
+  const repo = repoWith({
+    "package.json": pkg("next"),
+    "app/page.tsx": 'export default function Home() { return <head><meta name="robots" content="noindex, nofollow" /></head>; }\n',
+  });
+  assert.ok(signals(audit(repo)).includes(NOINDEX));
+});
+
+test("the page lines change no score", () => {
+  for (const repo of [bare(), withAll("metadata")]) {
+    const listing = listRepo(repo, readInstallRecord(repo));
+    const state = detect(listing, createReader(repo).read);
+    const stripped = { ...state, pages: undefined, ignore: undefined };
+    assert.deepEqual(scoreReadiness(state), scoreReadiness(stripped));
+  }
+});
+
+test("a folder that is not a web app gets no page lines", () => {
+  const found = signals(audit(repoWith({ "package.json": pkg("commander"), "cli.js": "console.log(1);\n" })));
+  for (const line of Object.values(PAGE_LINES)) assert.ok(!found.includes(line), line);
+});
+
+const STORE_CODE = 'import fs from "node:fs";\nimport path from "node:path";\nconst dir = process.env.PANTRY_DATA_DIR || path.join(process.cwd(), ".pantry");\nexport const save = (t) => fs.writeFileSync(path.join(dir, "vault.json"), t);\nconst key = process.env.SECRET_KEY;\n';
+
+// Whether the ignore rules cover a path is asked of git itself, so these folders are git repos.
+const gitRepoWith = (files) => {
+  const dir = repoWith(files);
+  execFileSync("git", ["init", "-q"], { cwd: dir, stdio: "pipe" });
+  return dir;
+};
+const gitAudit = (repo) => audit(repo, { ignoredPaths: gitModule.ignoredPaths });
+
+test("the ignore file: env files, database files and each local data folder the code names, each on its own line", () => {
+  const repo = gitRepoWith({
+    "package.json": pkg("next", "better-sqlite3"),
+    "src/store.ts": STORE_CODE,
+    "src/db.ts": 'const db = new Database(".data/app.db");\nfs.mkdirSync(".data", { recursive: true });\n',
+    ".gitignore": "node_modules/\n.env*.local\n",
+  });
+  const result = gitAudit(repo);
+  const found = signals(result);
+  assert.ok(found.includes(IGNORE.env), "env");
+  assert.ok(found.includes(IGNORE.db), "db");
+  assert.ok(found.includes(IGNORE.folder(".pantry")), "pantry");
+  assert.ok(found.includes(IGNORE.folder(".data")), "data");
+  const at = result.findings.find((f) => f.signal === IGNORE.folder(".pantry"));
+  assert.deepEqual(at && { path: at.path, line: at.line }, { path: "src/store.ts", line: 3 });
+});
+
+test("an ignore file that covers them takes every ignore line away", () => {
+  for (const ignore of [".env\n.env.*\n!.env.example\n*.db\n*.sqlite*\n.pantry/\n/.data\n", ".env*\n*.db\n*.sqlite\n/.pantry/\n.data/\n"]) {
+    const repo = gitRepoWith({
+      "package.json": pkg("next", "better-sqlite3"),
+      "src/store.ts": STORE_CODE,
+      "src/db.ts": 'const db = new Database(".data/app.db");\n',
+      ".gitignore": ignore,
+    });
+    const found = signals(gitAudit(repo));
+    for (const line of [IGNORE.env, IGNORE.db, IGNORE.folder(".pantry"), IGNORE.folder(".data")]) {
+      assert.ok(!found.includes(line), `${JSON.stringify(ignore)}: ${line}`);
+    }
+  }
+});
+
+test("each kind of local data is found: a dot folder made by mkdir, a folder in a write call, a sqlite file name", () => {
+  const repo = gitRepoWith({
+    "package.json": pkg("next"),
+    "src/a.ts": 'fs.writeFileSync(path.join(".data", "x.json"), t);\nconst file = "local.sqlite";\n',
+    "src/b.ts": 'await fs.promises.mkdir(".pantry", { recursive: true });\n',
+  });
+  const found = signals(gitAudit(repo));
+  assert.ok(found.includes(IGNORE.folder(".data")));
+  assert.ok(found.includes(IGNORE.folder(".pantry")));
+  assert.ok(found.includes(IGNORE.db));
+});
+
+test("an ignore rule taken back by a later \"!\" rule does not count: git reads the last match", () => {
+  const repo = gitRepoWith({ "package.json": pkg("next"), "src/a.ts": "const key = process.env.SECRET_KEY;\n", ".gitignore": ".env*\n!.env\n" });
+  assert.ok(signals(gitAudit(repo)).includes(IGNORE.env));
+  const kept = gitRepoWith({ "package.json": pkg("next"), "src/a.ts": "const key = process.env.SECRET_KEY;\n", ".gitignore": "!.env\n.env*\n" });
+  assert.ok(!signals(gitAudit(kept)).includes(IGNORE.env));
+});
+
+test("an ignore rule written with a character class is read as git reads it", () => {
+  const repo = gitRepoWith({ "package.json": pkg("next"), "src/a.ts": "const key = process.env.SECRET_KEY;\n", ".gitignore": ".env*\n!.en[v]\n" });
+  assert.ok(signals(gitAudit(repo)).includes(IGNORE.env));
+  const covered = gitRepoWith({ "package.json": pkg("next"), "src/a.ts": "const key = process.env.SECRET_KEY;\n", ".gitignore": ".[e]nv\n" });
+  assert.ok(!signals(gitAudit(covered)).includes(IGNORE.env));
+});
+
+test("where git cannot answer, each ignore line says it could not check, never nothing", () => {
+  const files = { "package.json": pkg("next"), "src/a.ts": "const key = process.env.SECRET_KEY;\nfs.mkdirSync(\".store\");\n", ".gitignore": ".env\n.store/\n" };
+  const lines = [
+    "check: could not check, because git could not answer in this folder, whether there is an ignore entry (.gitignore) for env files (.env, .env.*)",
+    "check: could not check, because git could not answer in this folder, whether there is an ignore entry (.gitignore) for .store/, a folder the code writes local data to",
+  ];
+  // Not a git repo; and a git repo audited with no way to ask git.
+  for (const found of [signals(gitAudit(repoWith(files))), signals(audit(gitRepoWith(files)))]) {
+    for (const line of lines) assert.ok(found.includes(line), line);
+  }
+  // The control: the same folder as a git repo, asked: covered, so no line at all.
+  const asked = signals(gitAudit(gitRepoWith(files)));
+  assert.ok(!asked.some((s) => s.includes("ignore entry")), asked.join("\n"));
+});
+
+test("over the protocol, the readiness check asks git whether the ignore file covers a path", async () => {
+  const repo = gitRepoWith({ "package.json": pkg("next"), "src/a.ts": "const key = process.env.SECRET_KEY;\n", ".gitignore": ".env\n" });
+  const bare = gitRepoWith({ "package.json": pkg("next"), "src/a.ts": "const key = process.env.SECRET_KEY;\n" });
+  const sent = [];
+  const server = createServer({ send: (message) => sent.push(message), cwd: root });
+  const ask = async (id, dir) => {
+    await server.receive(JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "readiness_audit", arguments: { repo: dir } } }));
+    for (let i = 0; i < 50 && !sent.some((m) => m.id === id); i += 1) await new Promise((resolve) => setImmediate(resolve));
+    return sent.find((m) => m.id === id).result.content[0].text;
+  };
+  const covered = await ask(1, repo);
+  assert.ok(!covered.includes("ignore entry"), covered);
+  assert.ok((await ask(2, bare)).includes(IGNORE.env));
 });

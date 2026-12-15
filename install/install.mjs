@@ -44,7 +44,13 @@ Claude Code (claude mcp add). Run it again to update.
 
   (no options)     install into your Claude config folder
                    (CLAUDE_CONFIG_DIR if set, else <home>/.claude)
-  --project <dir>  install into <dir>/.claude instead, for that project only
+  --project <dir>  install into <dir>/.claude instead, for that project only.
+                   It also adds a short routing block to <dir>/CLAUDE.md,
+                   between two marker lines, so Claude Code hands plain
+                   requests about the product to ${NAME}; your own text in that
+                   file is left as it is, and --uninstall takes the block out
+  --no-routing     with --project: leave the routing block out (and take out
+                   one added before); ${NAME} is then reached by name only
   --target <dir>   use <dir> as the config folder
   --uninstall      remove vladz.md, the helper and its registration; your undo
                    history stays. If vladz.md was edited, or is not ours, it
@@ -68,12 +74,13 @@ class UsageError extends Error {}
 class Refusal extends Error {}
 
 function parseArgs(argv) {
-  const opts = { project: null, target: null, uninstall: false, dryRun: false, help: false, permission: null };
+  const opts = { project: null, target: null, uninstall: false, dryRun: false, help: false, permission: null, noRouting: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") opts.help = true;
     else if (arg === "--uninstall") opts.uninstall = true;
     else if (arg === "--dry-run") opts.dryRun = true;
+    else if (arg === "--no-routing") opts.noRouting = true;
     else if (arg === "--project" || arg === "--target") {
       const value = argv[++i];
       if (!value || value.startsWith("--")) throw new UsageError(`${arg} needs a folder`);
@@ -89,6 +96,7 @@ function parseArgs(argv) {
   }
   if (opts.project && opts.target) throw new UsageError("use --project or --target, not both");
   if (opts.permission && opts.uninstall) throw new UsageError("--permission is for installing, not with --uninstall");
+  if (opts.noRouting && !opts.project) throw new UsageError("--no-routing is for --project only");
   return opts;
 }
 
@@ -173,7 +181,122 @@ function readRecord(path) {
   }
 }
 
-function readSource() {
+// ---- routing: in a project, Claude Code hands plain requests to the agent --------------
+
+const ROUTING_START = `<!-- ${HANDLE}:routing:start -->`;
+const ROUTING_END = `<!-- ${HANDLE}:routing:end -->`;
+// The installer's own text. What stands between the markers in a file is replaced as text,
+// never read for instructions, kept or run.
+const ROUTING_BLOCK = [
+  ROUTING_START,
+  `These lines apply when the ${HANDLE} agent is installed here; otherwise carry on as usual.`,
+  `Hand plain-English requests to plan, build or change this product, or to check how ready it is to launch, to the ${HANDLE} agent on the first turn, and show its reply as it is.`,
+  `After a ${NAME} job, ${NAME} merges it through its own merge step when its rules allow; then run this project's tests and build on the person's branch and say the result.`,
+  `Never run git on its ${HANDLE}/ branches, never make its changes yourself, never answer its questions for the person, and never change its permission level.`,
+  ROUTING_END,
+].join("\n");
+const ROUTING_RECORD = "routing.json";
+const ROUTING_TAIL =
+  `it asks Claude Code to hand plain requests to plan, build or change this product, or to check how ready it is to launch, to ${NAME}. ` +
+  "To leave it out, install with --no-routing; to remove it, run the installer with --project and --uninstall, or delete those lines.";
+// Only the agent file a project install writes carries this sentence: an agent file in the
+// user's config folder is loaded in every project of theirs.
+const DESCRIPTION_ANCHOR = `Use when the user says @${HANDLE} or asks for ${NAME}, to talk through their product, plan the next step, or have their repo read and explained.`;
+const PROACTIVE =
+  `Use PROACTIVELY, without the person typing its name, when they ask in plain words to plan, build or change their product, ` +
+  `or how ready it is to launch: hand that request to ${NAME} on its first turn.`;
+
+/** Where one balanced marker pair stands in `text`, null for none; a refusal for anything else. */
+function markersIn(text, file) {
+  const count = (marker) => text.split(marker).length - 1;
+  const start = text.indexOf(ROUTING_START);
+  const end = text.indexOf(ROUTING_END);
+  if (count(ROUTING_START) === 0 && count(ROUTING_END) === 0) return null;
+  if (count(ROUTING_START) !== 1 || count(ROUTING_END) !== 1 || end < start) {
+    throw new Refusal(
+      `${file} holds ${NAME}'s routing markers more than once, or a start without its end; nothing was changed. ` +
+        "Leave one start and one end marker, or remove both, then run the installer again.",
+    );
+  }
+  return { start, end: end + ROUTING_END.length };
+}
+
+/**
+ * Works out the routing change, writing nothing: "add" puts the block in (or replaces it),
+ * "remove" takes it out. Refuses a link, a non-file or broken markers before anything is changed.
+ */
+function planRouting(paths, mode) {
+  const file = join(paths.project, "CLAUDE.md");
+  const recordFile = join(paths.project, ".claude", HANDLE, ROUTING_RECORD);
+  if (look(file)?.isSymbolicLink()) {
+    throw new Refusal(`${file} is a link; the routing block is never written through a link. Nothing was changed.`);
+  }
+  const stat = look(file);
+  if (stat && !stat.isFile()) throw new Refusal(`${file} is not a regular file. Nothing was changed.`);
+  refuseSymlink(recordFile);
+  const bytes = stat ? readFileSync(file) : null;
+  const current = bytes ? bytes.toString("utf8") : null;
+  // Only text that reads back to the same bytes is changed: the person's bytes outside the markers stay as they are.
+  if (bytes && !Buffer.from(current, "utf8").equals(bytes)) {
+    throw new Refusal(`${file} is not UTF-8 text, so the routing block is not written into it or taken out of it. Nothing was changed.`);
+  }
+  const at = current === null ? null : markersIn(current, file);
+  let record = {};
+  try {
+    record = JSON.parse(readFileSync(recordFile, "utf8")) ?? {};
+  } catch {
+    /* no record: the file is the person's, and nothing was added to its last line */
+  }
+  if (mode === "add") {
+    if (at) return { mode, file, recordFile, current, next: current.slice(0, at.start) + ROUTING_BLOCK + current.slice(at.end), record: null };
+    if (current === null) return { mode, file, recordFile, current, next: `${ROUTING_BLOCK}\n`, record: { created: true, addedNewline: false } };
+    const addedNewline = current !== "" && !current.endsWith("\n");
+    return { mode, file, recordFile, current, next: `${current}${addedNewline ? "\n" : ""}${ROUTING_BLOCK}\n`, record: { created: false, addedNewline } };
+  }
+  if (!at) return { mode, file, recordFile, current, next: current, record: null, removeRecord: look(recordFile) !== null };
+  let rest = current.slice(at.end);
+  if (rest.startsWith("\r\n")) rest = rest.slice(2);
+  else if (rest.startsWith("\n")) rest = rest.slice(1);
+  let before = current.slice(0, at.start);
+  if (record.addedNewline === true && rest === "" && before.endsWith("\n")) before = before.slice(0, -1);
+  const next = before + rest;
+  return { mode, file, recordFile, current, next, deleteFile: record.created === true && next === "", record: null, removeRecord: true };
+}
+
+/** Says what the routing change would do (dry run) or does it. */
+function applyRouting(plan, dryRun, say) {
+  const { mode, file, current, next } = plan;
+  if (mode === "add") {
+    if (dryRun) {
+      say(`Would ${current?.includes(ROUTING_START) ? "replace the" : "add this"} routing block ${current?.includes(ROUTING_START) ? "in" : "to"} ${file}:\n${ROUTING_BLOCK}`);
+      return;
+    }
+    if (next !== current) {
+      writeAtomic(file, next);
+      if (plan.record) {
+        ensureWritableDir(dirname(plan.recordFile));
+        writeAtomic(plan.recordFile, `${JSON.stringify(plan.record)}\n`);
+      }
+    }
+    const verb = current === null || !current.includes(ROUTING_START) ? "Added the routing block to" : next === current ? "The routing block is already current in" : "Updated the routing block in";
+    say(`${verb} ${file} (between ${ROUTING_START} and ${ROUTING_END}): ${ROUTING_TAIL}`);
+    return;
+  }
+  if (next === current) {
+    if (!dryRun && plan.removeRecord) rmSync(plan.recordFile, { force: true });
+    return;
+  }
+  if (dryRun) {
+    say(`Would remove the routing block from ${file}.`);
+    return;
+  }
+  if (plan.deleteFile) rmSync(file);
+  else writeAtomic(file, next);
+  rmSync(plan.recordFile, { force: true });
+  say(plan.deleteFile ? `Removed the routing block from ${file}, and the file, which the installer had made.` : `Removed the routing block from ${file}.`);
+}
+
+function readSource(routed = false) {
   let template;
   try {
     template = readFileSync(SOURCE_PATH);
@@ -183,7 +306,12 @@ function readSource() {
   // The agent file holds {{NAME}} where the spoken name goes. It is filled in here, so the
   // installed bytes, their hash and the install record all describe the filled-in file.
   // A copy made without this installer shows the placeholder.
-  const bytes = Buffer.from(template.toString("utf8").replaceAll("{{NAME}}", NAME), "utf8");
+  let text = template.toString("utf8").replaceAll("{{NAME}}", NAME);
+  if (routed) {
+    if (!text.includes(DESCRIPTION_ANCHOR)) throw new Refusal("agent/vladz.md has no description line to add the routing sentence to");
+    text = text.replace(DESCRIPTION_ANCHOR, `${DESCRIPTION_ANCHOR} ${PROACTIVE}`);
+  }
+  const bytes = Buffer.from(text, "utf8");
   const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(bytes.toString("utf8"))?.[1] ?? "";
   const version = /^version:[ \t]*(\S+)[ \t]*\r?$/m.exec(frontmatter)?.[1];
   if (!version) throw new Refusal("agent/vladz.md has no version in its frontmatter");
@@ -946,20 +1074,30 @@ function setPermission(paths, level, dryRun, say) {
 
 function install(paths, dryRun, say, complain) {
   if (Number(process.versions.node.split(".")[0]) < 22) throw new Refusal(`${NAME} needs Node 22 or newer`);
-  // Read everything first: an incomplete copy of the repo changes nothing.
-  const agent = readSource();
+  // Read everything first: an incomplete copy of the repo, or a CLAUDE.md the block cannot go
+  // into, changes nothing.
+  const routed = Boolean(paths.project) && !paths.noRouting;
+  const agent = readSource(routed);
   const helper = readHelperSource();
+  const routing = paths.project ? planRouting(paths, routed ? "add" : "remove") : null;
   if (!cleanUpOld(paths, dryRun, say, complain)) return false;
   installAgent(paths, agent, dryRun, say);
   const registered = installHelper(paths, helper, dryRun, say, complain);
   if (registered && paths.permission) setPermission(paths, paths.permission, dryRun, say);
+  if (routing) {
+    applyRouting(routing, dryRun, say);
+    if (!routed) say(`Left out the routing block (--no-routing): ${NAME} is reached by name only.`);
+  }
   if (dryRun) say("Dry run: nothing was written.");
   else if (registered) sayHowToStart(paths, say);
   return registered;
 }
 
 function uninstall(paths, dryRun, say, complain) {
+  // Refuses first, changing nothing, if CLAUDE.md is a link or its markers are broken.
+  const routing = paths.project ? planRouting(paths, "remove") : null;
   uninstallAgent(paths, dryRun, say); // refuses first if vladz.md is not safe to remove
+  if (routing) applyRouting(routing, dryRun, say); // before the helper, so its folder can go when empty
   const clean = uninstallHelper(paths, dryRun, say, complain);
   if (dryRun) say("Dry run: nothing was written.");
   return clean;
@@ -973,7 +1111,7 @@ function main(argv) {
       say(USAGE);
       return 0;
     }
-    const paths = { ...locate(opts), permission: opts.permission };
+    const paths = { ...locate(opts), permission: opts.permission, noRouting: opts.noRouting };
     const complain = (line) => console.error(line);
     return (opts.uninstall ? uninstall : install)(paths, opts.dryRun, say, complain) ? 0 : 1;
   } catch (err) {

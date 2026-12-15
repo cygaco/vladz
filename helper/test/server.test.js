@@ -16,25 +16,33 @@ const client = (options = {}) => connect({ ...options, env: { [markerName]: mark
 
 const start = { repo: ".", intent: "say hi", files: ["greeting.txt"] };
 
-test("handshake: discover is unknown, initialize echoes the version, ten tools are listed", async () => {
+test("handshake: discover is unknown, initialize echoes the version, eleven tools are listed", async () => {
   const c = client();
-  assert.equal((await c.request("server/discover", {})).error.code, -32601);
-  assert.equal((await c.request("no/such/method", {})).error.code, -32601);
-  const hello = await c.initialize();
-  const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-  assert.equal(hello.protocolVersion, "2025-11-25");
-  assert.deepEqual(hello.capabilities, { tools: {} });
-  assert.deepEqual(hello.serverInfo, { name: "vladz", version });
-  assert.deepEqual((await c.request("ping")).result, {});
-  const { tools } = (await c.request("tools/list")).result;
-  assert.deepEqual(
-    tools.map((t) => t.name),
-    [
-      ...["status", "readiness_audit", "start_job", "write_file", "edit_file", "finish_job", "undo_job"],
-      ...["plan_back_office", "start_approved_job", "back_office_result"],
-    ],
-  );
-  await c.stop();
+  try {
+    assert.equal((await c.request("server/discover", {})).error.code, -32601);
+    assert.equal((await c.request("no/such/method", {})).error.code, -32601);
+    const hello = await c.initialize();
+    const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+    assert.equal(hello.protocolVersion, "2025-11-25");
+    assert.deepEqual(hello.capabilities, { tools: {} });
+    assert.deepEqual(hello.serverInfo, { name: "vladz", version });
+    assert.deepEqual((await c.request("ping")).result, {});
+    const { tools } = (await c.request("tools/list")).result;
+    assert.deepEqual(
+      tools.map((t) => t.name),
+      [
+        ...["status", "readiness_audit", "start_job", "write_file", "edit_file", "finish_job", "merge_job", "undo_job"],
+        ...["plan_back_office", "start_approved_job", "back_office_result"],
+      ],
+    );
+    // merge_job takes one thing, the job; finish_job has no option that skips a check.
+    const schema = (name) => tools.find((t) => t.name === name)?.inputSchema;
+    assert.deepEqual(Object.keys(schema("merge_job")?.properties ?? {}), ["job"]);
+    assert.deepEqual(schema("merge_job")?.required, ["job"]);
+    assert.deepEqual(Object.keys(schema("finish_job").properties), ["job", "summary"]);
+  } finally {
+    await c.stop();
+  }
 });
 
 test("a whole job over the protocol, approved by the user; an inherited secret is never stored or printed", async () => {

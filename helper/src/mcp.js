@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { EFFORTS, MAX_BRIEF, MODELS, VALID_MINUTES } from "./approvals.js";
 import { createJobs } from "./jobs.js";
 import { NAME } from "./name.js";
+import { ignoredPaths } from "./git.js";
 import { readinessAudit } from "./readiness.js";
 import { Refusal } from "./refusal.js";
 
@@ -65,6 +66,13 @@ export const TOOLS = [
     inputSchema: object({ job: JOB, summary: text("Short summary of what changed") }, ["job", "summary"]),
   },
   {
+    name: "merge_job",
+    description:
+      "Merge a finished job into the branch it started from, when the person's permission level allows it: " +
+      "a fast-forward or a clean merge, never one with a conflict. Returns the undo line.",
+    inputSchema: object({ job: JOB }, ["job"]),
+  },
+  {
     name: "undo_job",
     description: "Undo a running job (restore its files) or a finished one (revert its commit on its branch).",
     inputSchema: object({ job: JOB }, ["job"]),
@@ -110,6 +118,11 @@ export const shown = (value) =>
 const startQuestion = (plan) =>
   `${NAME} wants to change these files on a new branch in ${shown(plan.repo)}: ${plan.files.map(shown).join(", ")}. ` +
   `Intent: ${shown(plan.intent)}. You approve the files and the intent, not the exact text.`;
+
+const mergeQuestion = (plan) =>
+  `${NAME} wants to merge job ${plan.job.id} into ${shown(plan.target)} in ${shown(plan.repo)}` +
+  ` (${plan.how === "fast-forward" ? "a fast-forward" : "a merge commit"}). Files: ${plan.files.map(shown).join(", ")}. ` +
+  "You approve merging the job's commit as it is into that branch.";
 
 // The brief comes last, whole, so that nothing in it can pass for the lines above.
 const backOfficeQuestion = (plan) =>
@@ -180,7 +193,7 @@ export function createServer({ send, cwd, env = process.env, approvalTimeoutMs =
 
   const handlers = {
     status: (args) => jobs.status(args),
-    readiness_audit: (args) => readinessAudit(args, { sessionDir: cwd }),
+    readiness_audit: (args) => readinessAudit(args, { sessionDir: cwd, ignoredPaths }),
     start_job: (args, requestId) => jobs.startJob(args, asker(requestId, startQuestion)),
     plan_back_office: (args, requestId) => jobs.planBackOffice(args, asker(requestId, backOfficeQuestion)),
     start_approved_job: (args) => jobs.startApprovedJob(args),
@@ -188,6 +201,7 @@ export function createServer({ send, cwd, env = process.env, approvalTimeoutMs =
     write_file: (args) => jobs.writeFile(args),
     edit_file: (args) => jobs.editFile(args),
     finish_job: (args) => jobs.finishJob(args),
+    merge_job: (args, requestId) => jobs.mergeJob(args, asker(requestId, mergeQuestion)),
     undo_job: (args) => jobs.undoJob(args),
   };
 

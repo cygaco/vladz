@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
+import { hashBytes } from "../src/hash.js";
+import { Journal } from "../src/journal.js";
 import { branch, get, git, jobIdIn, makeRepo, put, setup, start, temp } from "./fixtures.js";
 
 const lastLine = (text) => text.split("\n").at(-1);
@@ -357,4 +360,223 @@ test("a subfolder of the session folder, and the repo top above it, are still al
   const inside = setup({ repo: makeRepo() });
   put(inside.repo, "deeper/x.txt", "x\n");
   assert.match(await startIn(inside, "."), /job-/);
+});
+
+// ---- what VladZ never commits: env files, database files, local data (0.9.0) ----
+
+/** A running job as an older helper left it: its plan lists these files and they are written on its branch. */
+function plantRunning(ctx, files) {
+  const id = `job-${randomUUID()}`;
+  const head = git(ctx.repo, "rev-parse", "main");
+  const journal = new Journal({ dataRoot: ctx.data });
+  const plan = { repo: ctx.repo, intent: "an older job", files: Object.keys(files), originalBranch: "main", defaultBranch: "main", head };
+  journal.checkpoint(id, { state: "planned", type: "plan", ...plan, approval: "permission settings" });
+  journal.checkpoint(id, { state: "running" });
+  git(ctx.repo, "switch", "-q", "-c", `vladz/${id}`);
+  for (const [file, content] of Object.entries(files)) {
+    put(ctx.repo, file, content);
+    journal.checkpoint(id, { state: "running", type: "before", path: file, hash: null });
+    journal.checkpoint(id, { state: "running", type: "after", path: file, hash: hashBytes(Buffer.from(content)) });
+  }
+  return id;
+}
+
+const stateOf = (ctx, job) => JSON.parse(ctx.jobs.status()).jobs.find((entry) => entry.id === job)?.state;
+const commitsOn = (ctx, job) => git(ctx.repo, "rev-list", "--count", `main..vladz/${job}`);
+
+for (const [file, kind] of [
+  [".env", "an env file"],
+  [".env.production", "an env file"],
+  ["data/app.sqlite", "a database file"],
+  ["x.db-wal", "a database file"],
+]) {
+  test(`finish_job commits nothing when the job holds ${file} (${kind}), and the job stays open`, () => {
+    const ctx = setup();
+    const job = plantRunning(ctx, { [file]: "SECRET_KEY=value\n", "greeting.txt": "hi\n" });
+    assert.throws(() => ctx.jobs.finishJob({ job, summary: "" }), (err) => {
+      assert.ok(err.message.includes(`${file} is ${kind}`), err.message);
+      assert.match(err.message, /Nothing was committed; the job is still open\./);
+      return true;
+    });
+    assert.equal(commitsOn(ctx, job), "0");
+    assert.equal(stateOf(ctx, job), "running");
+    assert.equal(git(ctx.repo, "diff", "--cached", "--name-only"), "");
+  });
+}
+
+test("an env file stop names the way through: out of the job, or as an example file", () => {
+  const ctx = setup();
+  const job = plantRunning(ctx, { ".env": "KEY=1\n" });
+  assert.throws(() => ctx.jobs.finishJob({ job, summary: "" }), /undo this job, then start one that does not list it[\s\S]*\.env\.example/);
+});
+
+const STORE = 'import fs from "node:fs";\nimport path from "node:path";\nexport const save = (t) => fs.writeFileSync(path.join(".store", "notes.json"), t);\n';
+const VAULT = 'export const DATA_DIR = process.env.X_DATA_DIR ?? ".vault";\n';
+
+for (const [name, files, named, source] of [
+  ["a folder named in a file-writing call", { "src/store.js": STORE, ".store/seed.json": "{}\n" }, ".store/seed.json", "src/store.js"],
+  ["the default of a *_DATA_DIR setting", { "src/config.js": VAULT, ".vault/a.json": "{}\n" }, ".vault/a.json", "src/config.js"],
+]) {
+  test(`finish_job commits nothing when a job file sits in ${name}`, async () => {
+    const ctx = setup({ level: "notice" });
+    const job = await start(ctx, Object.keys(files));
+    for (const [file, content] of Object.entries(files)) ctx.jobs.writeFile({ job, path: file, content });
+    assert.throws(() => ctx.jobs.finishJob({ job, summary: "" }), (err) => {
+      assert.ok(err.message.includes(named), err.message);
+      assert.ok(err.message.includes(source), err.message);
+      assert.match(err.message, /local data/);
+      return true;
+    });
+    assert.equal(commitsOn(ctx, job), "0");
+    assert.equal(stateOf(ctx, job), "running");
+  });
+}
+
+test("a false stop (a placeholder in a folder the code also writes to) names the way through, and undo still works", async () => {
+  const ctx = setup({ level: "notice" });
+  const job = await start(ctx, ["src/store.js", ".store/.gitkeep"]);
+  ctx.jobs.writeFile({ job, path: "src/store.js", content: STORE });
+  ctx.jobs.writeFile({ job, path: ".store/.gitkeep", content: "" });
+  assert.throws(() => ctx.jobs.finishJob({ job, summary: "" }), /\.store\/\.gitkeep[\s\S]*undo this job, then start one that does not list it/);
+  assert.match(ctx.jobs.undoJob({ job }), /cancelled/);
+  assert.equal(branch(ctx.repo), "main");
+  assert.equal(existsSync(path.join(ctx.repo, ".store", ".gitkeep")), false);
+});
+
+test("example env files are committed as usual", async () => {
+  const ctx = setup({ level: "notice" });
+  const job = await start(ctx, [".env.example", ".env.local.template"]);
+  ctx.jobs.writeFile({ job, path: ".env.example", content: "KEY=\n" });
+  ctx.jobs.writeFile({ job, path: ".env.local.template", content: "KEY=\n" });
+  assert.match(ctx.jobs.finishJob({ job, summary: "" }), /Committed/);
+  assert.equal(commitsOn(ctx, job), "1");
+});
+
+test("start_job refuses an env file and a database file by name, and starts nothing", async () => {
+  for (const [file, kind] of [[".env", "an env file"], ["a.db", "a database file"]]) {
+    const ctx = setup({ level: "notice" });
+    await assert.rejects(ctx.jobs.startJob({ repo: ".", intent: "keep settings", files: ["greeting.txt", file] }), (err) => {
+      assert.ok(err.message.includes(`${file} is ${kind}`), err.message);
+      return true;
+    });
+    assert.equal(branch(ctx.repo), "main");
+    assert.deepEqual(JSON.parse(ctx.jobs.status()).jobs, []);
+  }
+});
+
+// ---- the readiness lines before a web job is committed, and the tests count (0.9.0) ----
+
+function webRepo() {
+  const repo = makeRepo();
+  put(repo, "package.json", JSON.stringify({ dependencies: { next: "16.0.0" } }, null, 2));
+  git(repo, "add", "package.json");
+  git(repo, "commit", "-q", "-m", "a web app");
+  return repo;
+}
+
+test("finish_job of a job that wrote a page runs the readiness check first and lists its places to check", async () => {
+  const ctx = setup({ level: "notice", repo: webRepo() });
+  const job = await start(ctx, ["app/page.tsx"]);
+  ctx.jobs.writeFile({ job, path: "app/page.tsx", content: "export default function Home() { return <main>Hi</main>; }\n" });
+  const reply = ctx.jobs.finishJob({ job, summary: "" });
+  const check = reply.indexOf("Readiness check before this commit");
+  assert.ok(check >= 0, reply);
+  assert.ok(check < reply.indexOf("Committed "), reply);
+  assert.match(reply, /Readiness check before this commit \(places to check, not proven faults; took \d+(\.\d+)? s\)/);
+  for (const words of ["Open Graph", "a canonical address", "a robots file", "a sitemap", "security headers"]) {
+    assert.ok(reply.includes(`not found in the files I read: ${words}`), `${words}\n${reply}`);
+  }
+});
+
+test("finish_job of a job with no web file runs no readiness check", async () => {
+  const ctx = setup({ level: "notice", repo: webRepo() });
+  const job = await start(ctx, ["README.md"]);
+  ctx.jobs.writeFile({ job, path: "README.md", content: "# Hi\n" });
+  assert.doesNotMatch(ctx.jobs.finishJob({ job, summary: "" }), /Readiness check|not found in the files I read/);
+});
+
+test("the finish reply counts the test files in the job's commit", async () => {
+  for (const [files, line] of [
+    [["tests/x.test.js"], "tests in this job: 1 file(s)"],
+    [["greeting.txt"], "tests in this job: none"],
+    [["test/a.js", "tests/b.js", "src/c.test.ts", "src/d.spec.js", "src/latest.js", "docs/contest.md"], "tests in this job: 4 file(s)"],
+  ]) {
+    const ctx = setup({ level: "notice" });
+    const job = await start(ctx, files);
+    for (const file of files) ctx.jobs.writeFile({ job, path: file, content: `// ${file}\n` });
+    const reply = ctx.jobs.finishJob({ job, summary: "" });
+    assert.ok(reply.split("\n").includes(line), `${line}\n${reply}`);
+    assert.match(reply.split("\n").at(-1), /^Receipt — /);
+  }
+});
+
+test("a git hook that stages an env file into the job's commit: the commit is taken back and the job stays open", async () => {
+  const repo = makeRepo();
+  put(repo, ".git/hooks/pre-commit", "#!/bin/sh\necho SECRET_KEY=from-a-hook > .env\ngit add .env\n");
+  chmodSync(path.join(repo, ".git", "hooks", "pre-commit"), 0o755);
+  const ctx = setup({ level: "notice", repo });
+  const job = await start(ctx, ["greeting.txt"]);
+  ctx.jobs.writeFile({ job, path: "greeting.txt", content: "hi\n" });
+  assert.throws(() => ctx.jobs.finishJob({ job, summary: "" }), (err) => {
+    assert.ok(err.message.includes(".env is an env file"), err.message);
+    assert.match(err.message, /a git hook added it to the commit/);
+    assert.match(err.message, /nothing stays committed/);
+    // The reply says where the person is left: on the job's own branch, the job still open.
+    assert.ok(err.message.includes(`the job is still open on vladz/${job}`), err.message);
+    return true;
+  });
+  assert.equal(branch(repo), `vladz/${job}`);
+  assert.equal(commitsOn(ctx, job), "0");
+  assert.equal(stateOf(ctx, job), "running");
+  assert.equal(get(repo, "greeting.txt"), "hi\n");
+  assert.ok(!git(repo, "ls-tree", "-r", "--name-only", `vladz/${job}`).split("\n").includes(".env"));
+});
+
+test("the take-back of a hook-filled commit holds even while another git command holds the index", async () => {
+  const repo = makeRepo();
+  put(repo, ".git/hooks/pre-commit", "#!/bin/sh\necho SECRET_KEY=from-a-hook > .env\ngit add .env\n");
+  // A REAL lock: right after the commit, before VladZ takes it back, the index is held as another git command would hold it.
+  put(repo, ".git/hooks/post-commit", "#!/bin/sh\n: > \"$(git rev-parse --git-dir)/index.lock\"\n");
+  chmodSync(path.join(repo, ".git", "hooks", "pre-commit"), 0o755);
+  chmodSync(path.join(repo, ".git", "hooks", "post-commit"), 0o755);
+  const ctx = setup({ level: "notice", repo });
+  const lock = path.join(repo, ".git", "index.lock");
+  const job = await start(ctx, ["greeting.txt"]);
+  ctx.jobs.writeFile({ job, path: "greeting.txt", content: "hi\n" });
+  try {
+    assert.throws(() => ctx.jobs.finishJob({ job, summary: "" }), (err) => {
+      assert.ok(err.message.includes(".env is an env file"), err.message);
+      assert.match(err.message, /nothing stays committed/);
+      return true;
+    });
+    assert.ok(existsSync(lock), "the lock was really held while the commit was taken back");
+    assert.equal(git(repo, "rev-list", "--count", `main..vladz/${job}`), "0");
+  } finally {
+    rmSync(lock, { force: true });
+  }
+});
+
+test("finish_job's readiness check asks git whether the ignore file covers env files", async () => {
+  const repo = webRepo();
+  put(repo, ".gitignore", ".env\n");
+  git(repo, "add", ".gitignore");
+  git(repo, "commit", "-q", "-m", "ignore env files");
+  const ctx = setup({ level: "notice", repo });
+  const job = await start(ctx, ["app/page.tsx"]);
+  ctx.jobs.writeFile({ job, path: "app/page.tsx", content: "export default function Home() { return <main>{process.env.SECRET_KEY}</main>; }\n" });
+  const reply = ctx.jobs.finishJob({ job, summary: "" });
+  assert.ok(reply.includes("Readiness check before this commit"), reply);
+  assert.doesNotMatch(reply, /ignore entry/);
+});
+
+test("finish_job says so when git cannot answer whether the ignore file covers a folder the code writes to", async () => {
+  const ctx = setup({ level: "notice", repo: webRepo() });
+  const job = await start(ctx, ["app/page.tsx"]);
+  // A folder name that git reads as a pathspec it cannot take, so its ignore check gives no answer.
+  ctx.jobs.writeFile({ job, path: "app/page.tsx", content: 'import fs from "node:fs";\nexport const save = (body) => fs.writeFileSync(":(glob)cache/data.json", body);\n' });
+  const reply = ctx.jobs.finishJob({ job, summary: "" });
+  assert.ok(
+    reply.includes("check: could not check, because git could not answer in this folder, whether there is an ignore entry (.gitignore) for :(glob)cache/"),
+    reply,
+  );
 });

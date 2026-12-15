@@ -2,7 +2,7 @@
 // no network, starts no program and runs none of the product's code.
 
 import { detect } from "./audit-detect.js";
-import { launchLines } from "./audit-launch.js";
+import { ignoreLines, launchLines, pageLines } from "./audit-launch.js";
 import { DIMENSIONS, scoreReadiness } from "./audit-score.js";
 import { FILE_CAP, createReader, listRepo, openRepo, readInstallRecord } from "./audit-walk.js";
 
@@ -64,18 +64,20 @@ function seen(s) {
 
 /**
  * @param {unknown} repo absolute path of the folder to audit
- * @param {{cap?: number, sessionDir?: string}} [opts] `cap` is the most files that
+ * @param {{cap?: number, sessionDir?: string, ignoredPaths?: Function}} [opts] `cap` is the most files that
  *   will be read; `repo` must be `sessionDir` (default: the working folder) or inside it
  * @returns {{problem: string} | {readiness, findings, not_checked, scan}}
  */
-export function audit(repo, { cap = FILE_CAP, sessionDir } = {}) {
+export function audit(repo, { cap = FILE_CAP, sessionDir, ignoredPaths } = {}) {
   const opened = openRepo(repo, sessionDir);
   if (opened.problem) return { problem: opened.problem };
 
   const record = readInstallRecord(opened.root);
   const listing = listRepo(opened.root, record);
   const reader = createReader(opened.root, cap);
-  const state = detect(listing, reader.read);
+  // Whether the ignore rules cover a path is asked of git by the caller's function (this module starts no program).
+  const ignored = typeof ignoredPaths === "function" ? (paths) => ignoredPaths(opened.root, paths) : null;
+  const state = detect(listing, reader.read, { ignored });
   const { score, dimensions, excluded, gaps } = scoreReadiness(state, { capHit: reader.counts.cap_hit });
 
   const scored_count = Object.keys(dimensions).length;
@@ -83,7 +85,10 @@ export function audit(repo, { cap = FILE_CAP, sessionDir } = {}) {
   const gapLines = gaps.map(({ dimension, signal, guide }) =>
     guide ? { dimension, signal, path: null, line: null, guide } : { dimension, signal, path: null, line: null },
   );
-  const findings = [...seen(state), ...launchLines(state), ...gapLines].sort(
+  // A place to check that names no file is left out where its area is not scored, as a gap is.
+  const unscored = new Set(excluded.map((entry) => entry.dimension_id));
+  const places = [...pageLines(state), ...ignoreLines(state)].filter((f) => f.path !== null || !unscored.has(f.dimension));
+  const findings = [...seen(state), ...launchLines(state), ...places, ...gapLines].sort(
     (a, b) => DIMENSIONS.indexOf(a.dimension) - DIMENSIONS.indexOf(b.dimension),
   );
 

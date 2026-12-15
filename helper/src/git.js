@@ -19,23 +19,34 @@ function gitEnv() {
   return env;
 }
 
-/** Run git and return the result without throwing on a non-zero exit. */
-export function tryGit(cwd, args) {
+/** Run git and return the result without throwing on a non-zero exit. `input` is ours, never the protocol stream. */
+export function tryGit(cwd, args, input = "") {
   try {
     const stdout = execFileSync("git", args, {
       cwd,
       env: gitEnv(),
       encoding: "utf8",
-      input: "", // never let git or a hook read the protocol stream
+      input, // never let git or a hook read the protocol stream
       stdio: ["pipe", "pipe", "pipe"],
       maxBuffer: 64 * 1024 * 1024,
       timeout: 120_000,
       windowsHide: true,
     });
-    return { ok: true, stdout, stderr: "" };
+    return { ok: true, stdout, stderr: "", status: 0 };
   } catch (err) {
-    return { ok: false, stdout: String(err.stdout ?? ""), stderr: String(err.stderr || err.message) };
+    return { ok: false, stdout: String(err.stdout ?? ""), stderr: String(err.stderr || err.message), status: err.status ?? null };
   }
+}
+
+/**
+ * Which of these path names (from `root`) the repo's ignore rules cover, as git itself answers
+ * (check-ignore; the paths need not exist). A Set, or null when git cannot answer here.
+ */
+export function ignoredPaths(root, paths) {
+  if (!paths.length) return new Set();
+  const result = tryGit(root, ["check-ignore", "--no-index", "-z", "--stdin"], `${paths.join("\0")}\0`);
+  if (result.ok) return new Set(result.stdout.split("\0").filter(Boolean));
+  return result.status === 1 && !result.stdout ? new Set() : null; // 1: none of them; else git could not answer
 }
 
 /** Run git; a failure becomes a plain refusal. */
