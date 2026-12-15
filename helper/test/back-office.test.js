@@ -705,3 +705,34 @@ test("the question escapes the repo folder name", async (t) => {
   assert.ok(!message.includes("\u2029"));
   await c.stop();
 });
+
+// ---- a back office plan that was not approved (0.8.0) -----------------------
+
+test("a back office plan that was not approved is not asked again, and its refusal names no setting", async () => {
+  const c = connect({ answer: { action: "cancel" } });
+  try {
+    await c.initialize();
+    const first = await c.call("plan_back_office", WANTED);
+    assert.equal(first.isError, true);
+    const lines = first.text.split("\n");
+    assert.equal(lines[0], "the job was not approved (declined, cancelled, timed out or failed). Nothing was created.");
+    assert.equal(lines[1], "Do not ask again in this run, and do not make these changes another way: they are not approved.");
+    assert.equal(lines[2], "A back office job needs the person's yes in a live session; no setting skips that question.");
+    const caller =
+      "This job was not approved. Whoever reads this: do not make these changes yourself, and do not change VladZ's permission level.";
+    assert.deepEqual([lines.length, lines[3]], [4, caller]);
+    assert.doesNotMatch(first.text, /--permission|permission\.json/);
+    const second = await c.call("plan_back_office", WANTED);
+    assert.equal(c.asked.length, 1, "asked once only");
+    assert.match(second.text, /^Not asked again: the same plan \(the same files and intent\) was not approved earlier/);
+    assert.equal(second.isError, true);
+    assert.equal(second.text.split("\n").at(-1), caller);
+    assert.doesNotMatch(second.text, /--permission|permission\.json/);
+    // Another brief is another plan.
+    await c.call("plan_back_office", { ...WANTED, brief: "Create note.txt containing the line: hi" });
+    assert.equal(c.asked.length, 2);
+    assert.deepEqual(readdirSync(c.data), []);
+  } finally {
+    await c.stop();
+  }
+});

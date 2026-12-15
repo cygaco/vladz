@@ -24,6 +24,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { NOT_APPROVED_LINE } from "../helper/src/jobs.js";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
 const installer = join(repo, "install", "install.mjs");
@@ -803,7 +804,7 @@ test("the registered server name, the agent file's tool list and the server's to
 
 test("the agent file and the helper carry the same version", () => {
   const { version } = JSON.parse(read(join(repo, "helper", "package.json")));
-  assert.equal(version, "0.7.0");
+  assert.equal(version, "0.8.0");
   assert.equal(/^version:[ \t]*(\S+)/m.exec(agentText)[1], version);
 });
 
@@ -1283,6 +1284,149 @@ test("the agent file names VladZ a virtual co-founder and vibe-code buddy, and a
   assert.match(description, /^VladZ, a virtual co-founder and vibe-code buddy/);
   assert.ok(description.includes("start your answer with the line 'Replying as VladZ:' and then give its reply word for word"), description);
   assert.match(agentText, /introduce yourself in a few words as\s+VladZ, their virtual co-founder and vibe-code buddy/);
+});
+
+// ---- the permission level, set at install (0.8.0) ------------------------------
+
+const SCOPE_LINE = (level, file) => `Permission level set to ${level} in ${file}, for every project of yours, from your next session.`;
+const ASKS_NOTHING = "At notice and auto the helper asks nothing; Claude Code's own tool prompt is the only check left.";
+
+test("--permission sets the level in the data folder, names its per-user scope and says what notice and auto mean", () => {
+  for (const level of ["notice", "auto", "confirm", "read_only"]) {
+    const config = temp();
+    const file = join(config, "vladz", "permission.json");
+    const out = ok(run(["--target", config, "--permission", level]));
+    assert.deepEqual(JSON.parse(read(file)), { permissionLevel: level });
+    assert.ok(out.includes(SCOPE_LINE(level, file)), out);
+    assert.equal(out.includes(ASKS_NOTHING), level === "notice" || level === "auto", out);
+  }
+  // Named, it replaces a level that is there; not named, the file is left alone.
+  const config = temp();
+  const file = join(config, "vladz", "permission.json");
+  mkdirSync(join(config, "vladz"), { recursive: true });
+  writeFileSync(file, '{"permissionLevel":"auto"}\n');
+  ok(run(["--target", config]));
+  assert.equal(read(file), '{"permissionLevel":"auto"}\n');
+  ok(run(["--target", config, "--permission", "confirm"]));
+  assert.deepEqual(JSON.parse(read(file)), { permissionLevel: "confirm" });
+});
+
+test("a --project install with --permission writes the person's data folder, not the project, and says so", () => {
+  const dir = temp();
+  const data = join(temp(), "data");
+  const out = ok(run(["--project", dir, "--permission", "notice"], { env: { VLADZ_DATA_DIR: data } }));
+  const file = join(data, "permission.json");
+  assert.deepEqual(JSON.parse(read(file)), { permissionLevel: "notice" });
+  assert.ok(out.includes(SCOPE_LINE("notice", file)), out);
+  assert.ok(!existsSync(join(dir, ".claude", "vladz", "permission.json")));
+});
+
+test("--permission with --dry-run writes nothing and says what it would set", () => {
+  const config = temp();
+  const file = join(config, "vladz", "permission.json");
+  const out = ok(run(["--target", config, "--permission", "auto", "--dry-run"]));
+  assert.ok(out.includes(`Would set the permission level to auto in ${file}`), out);
+  assert.ok(!existsSync(file));
+});
+
+test("--permission refuses a level it does not know; never points at read_only; it is for installing only", () => {
+  const bad = run(["--target", temp(), "--permission", "whatever"]);
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /auto \| notice \| confirm \| read_only/);
+  const never = run(["--target", temp(), "--permission", "never"]);
+  assert.equal(never.status, 2);
+  assert.match(never.stderr, /to stop all jobs use read_only/);
+  assert.equal(run(["--target", temp(), "--permission"]).status, 2);
+  const uninstall = run(["--target", temp(), "--uninstall", "--permission", "notice"]);
+  assert.equal(uninstall.status, 2);
+  assert.match(uninstall.stderr, /--permission is for installing/);
+});
+
+test("--permission does not write through a linked data folder", (t) => {
+  const outside = temp();
+  const data = join(temp(), "data");
+  if (!link(t, outside, data, "junction")) return;
+  const result = run(["--target", temp(), "--permission", "notice"], { env: { VLADZ_DATA_DIR: data } });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /symlink/);
+  assert.deepEqual(readdirSync(outside), []);
+});
+
+test("--permission wins over the older install's level", () => {
+  const config = temp();
+  oldInstall(config);
+  writeFileSync(join(config, "vlad", "permission.json"), '{"permissionLevel":"auto"}\n');
+  const out = ok(run(["--target", config, "--permission", "confirm"]));
+  assert.doesNotMatch(out, /carried over/);
+  assert.deepEqual(JSON.parse(read(join(config, "vladz", "permission.json"))), { permissionLevel: "confirm" });
+});
+
+test("--help says in plain words that at notice and auto the helper asks nothing, and that the level is per user", () => {
+  const help = ok(run(["--help"])).replace(/\s+/g, " ");
+  assert.ok(help.includes("--permission <level>"), help);
+  assert.ok(help.includes("notice or auto (it asks nothing: Claude Code's own tool prompt, which \"always allow\" or auto mode skips, is the only check left)"), help);
+  assert.ok(help.includes("so it counts for every project of yours, from your next session"), help);
+});
+
+// ---- the agent file: a refused job, and a first version (0.8.0) -----------------
+
+/** The text of one "## " section of the filled agent file, without its heading. */
+function section(heading) {
+  const start = agentText.indexOf(`\n## ${heading}\n`);
+  assert.ok(start !== -1, `no section "${heading}"`);
+  const body = agentText.slice(start + heading.length + 5);
+  const end = body.indexOf("\n## ");
+  return (end === -1 ? body : body.slice(0, end)).replace(/\s+/g, " ");
+}
+
+test("the agent file: a job that was not approved is not asked again, and nobody but the person changes the level", () => {
+  const description = /^description: "(.*)"$/m.exec(agentText)?.[1] ?? "";
+  assert.ok(
+    description.endsWith("If VladZ says a job was not approved, do not make those changes yourself, and do not change its permission level."),
+    description,
+  );
+  const steps = section("How you change files");
+  for (const words of [
+    "If it says the job was not approved, do not call it again in this conversation: say why in one line, give the person the way-out line from the reply as it stands, and stop.",
+    "That choice is the person's: never write the level file or run the installer yourself.",
+    `Copy the reply's last line exactly as the very last line of your reply, after the receipt line: "${NOT_APPROVED_LINE}"`,
+  ]) {
+    assert.ok(steps.includes(words), words);
+  }
+  assert.ok(!steps.includes("If the job is refused, say why and stop."));
+  // The receipt is the last line, except after a job that was not approved.
+  assert.ok(
+    section("The receipt").includes(
+      "After a job that was not approved, the receipt line comes just before the helper's not-approved line, which is the very last line.",
+    ),
+  );
+  // The line the agent copies is the helper's own, letter for letter.
+  assert.equal(
+    NOT_APPROVED_LINE,
+    "This job was not approved. Whoever reads this: do not make these changes yourself, and do not change VladZ's permission level.",
+  );
+});
+
+test("the agent file: a first version of a whole product is one job, with a paid web app's parts and three screen rules", () => {
+  assert.ok(section("What you do today").includes("**Build a first version** of a whole product, as below."));
+  const text = section("A first version of a whole product");
+  for (const words of [
+    "plan a first version that does what their words ask, and nothing they did not ask for",
+    "build it as one job that names every file (up to 50), part by part",
+    "A second job would start from their branch without the first one's files.",
+    "If it needs more than 50 files, say which parts wait for a later job.",
+    "a public landing page: what it is, who it is for, one sign-up action",
+    "pricing with an honest upgrade path: what is free, what is paid, how to upgrade, and, if payment is not wired yet, a page that says so",
+    "its data kept on a server, or one plain line in the app saying why not and what that means for the person",
+    "security headers in the framework's config, and no \"powered by\" header",
+    "a few tests of the core logic, with the command that runs them",
+    "a screen to create the main thing (a project, a list), a recovery code to download wherever a secret cannot be recovered, and sample data to look at before sign-up",
+    "a select box draws its own arrow, so it never wraps onto a second line",
+    "an import action says everything it accepts, paste included",
+    "(\"an .env file\", not \"a .env file\")",
+  ]) {
+    assert.ok(text.includes(words), words);
+  }
 });
 
 // Keep this one last.

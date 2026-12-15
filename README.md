@@ -56,7 +56,7 @@ In your repo, a branch `vladz/<job id>` for each job.
 
 **Remove.** `node vladz/install/install.mjs --uninstall` (add the same `--project` if you used it). If you edited `vladz.md`, or one is there that the installer did not put there, the uninstall stops before removing anything and names the file; move it out of the agents folder, then run it again. Otherwise it removes the agent file, the helper and its registration, and names any helper file you changed and it kept. Your job history (the `vladz` folder in your Claude config folder), your `.bak` files and the job branches stay until you delete them.
 
-Add `--dry-run` to any run to see what would happen without changing anything. `--help` lists every option.
+Add `--permission <level>` to an install to set how much the helper does without asking you, for every project of yours, even with `--project` (see Approval; at `notice` and `auto` it asks nothing). Add `--dry-run` to any run to see what would happen without changing anything. `--help` lists every option.
 
 ## How a change works
 
@@ -68,21 +68,27 @@ A change is always a job:
 
 Your git hooks still run when the job commits, and they run whatever the repo holds. Look at a job's diff before you merge or run it.
 
+When you ask VladZ to build a whole product, its file asks it to plan a first version from the words of your request (for a paid web app: a landing page, pricing with an honest upgrade path, server storage or a plain line on why not, security headers, a few tests, a create screen, a recovery code where a secret cannot be recovered, and sample data before sign-up) and to build it as one job that names every file, up to 50. One job, because a second job starts from your branch without the first one's files.
+
 ## Approval
 
-You approve the files and the intent, not the exact text. At the `notice` and `auto` levels the only check is Claude Code's own tool prompt before the start-job tool runs, and "always allow" or auto mode skips it. A job then starts under your Claude Code permission settings, which may allow it without asking; the receipt says so and does not claim you approved it. At the default level, `confirm`, the helper also asks you its own question when Claude Code can show it. In a non-interactive run (`claude -p`) that question is cancelled, so jobs are refused unless the level is `notice` or `auto`. To set the level, put this in `vladz/permission.json` in your Claude config folder:
+You approve the files and the intent, not the exact text. At the `notice` and `auto` levels the only check is Claude Code's own tool prompt before the start-job tool runs, and "always allow" or auto mode skips it. A job then starts under your Claude Code permission settings, which may allow it without asking; the receipt says so and does not claim you approved it. At the default level, `confirm`, the helper also asks you its own question when Claude Code can show it. In a non-interactive run (`claude -p`) that question is cancelled at once (measured with Claude Code 2.1.347: answered "cancel" about 2 ms after it was sent), so jobs are refused unless the level is `notice` or `auto`. The refusal says so and tells you how to set the level; it tells the assistants reading it not to ask again, not to make the changes another way, and not to change the level themselves. The helper does not ask about the same plan again while it runs: a changed plan, or a new session, gets a new question.
+
+To set the level, install with `--permission notice` (or `auto`, `confirm`, `read_only`), or put this in `permission.json` in VladZ's data folder (`vladz/` in your Claude config folder, or the folder `VLADZ_DATA_DIR` names):
 
 ```json
 { "permissionLevel": "notice" }
 ```
 
-The levels are `confirm` (default), `notice` and `auto` (the helper asks nothing; the only check is Claude Code's own tool prompt) and `read_only` (no new jobs).
+The levels are `confirm` (default), `notice` and `auto` (the helper asks nothing; the only check is Claude Code's own tool prompt) and `read_only` (no new jobs). The level is yours, not a project's: it counts for every project of yours. The helper reads it when it starts; a change that asks more counts at once and stays while the helper runs, and one that asks less counts only when the helper next starts (a new session, or the helper reconnecting).
 
 ## Back office
 
 Ask VladZ to run a job in the background. You are asked for one yes up front, with the folder, the files, the intent, the model, the effort and the full instructions the background run will follow. Then your own session gets one command to run in the background, from your session's folder. The yes works once, within 30 minutes, and the work lands on a new branch like any other job. The background run cannot start another job, plan a new one, or undo anything. It needs a live session that can show you the question; there is no other way to approve it. Afterwards ask VladZ for the result: the receipt shows the model and effort you requested, and the model the run really used as Claude Code reported it.
 
 One limit: the approval file is checked for damage, not forgery. Your own main session can write that folder, but it can already change any file, so the approval gives it nothing new; VladZ itself has no shell or write tool and its helper refuses to write there. A background run finds the helper the same way any session in that folder does: through the per-user registration the install made, or, for a `--project` install, through the project's `.mcp.json`.
+
+The same holds for the level file: your main session's own file tools could write it, behind your own permission prompt, and a level that asks less would count when the helper next starts (never in the helper already running). VladZ's words tell it not to; nothing else stops it.
 
 ## Undo
 

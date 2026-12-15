@@ -6,6 +6,8 @@
 //                 client can show the question.
 //   notice, auto  the helper asks nothing; the only check is the client's own
 //                 tool prompt, which "always allow" or auto mode skips.
+// The helper reads the level when it starts. During a session the level can only
+// get stricter: a change that asks less counts from the next start.
 // "never" is not a level anyone can pick: it names things that are not allowed
 // at all. Someone who writes it most likely means read_only, so we say so.
 
@@ -26,6 +28,15 @@ export function isCeilingLevel(level) {
 
 export function isJobPermitted(level) {
   return level !== READ_ONLY_LEVEL;
+}
+
+// How much each level holds back: read_only most, then confirm; notice and auto
+// ask nothing alike.
+const HOLDS_BACK = Object.freeze({ auto: 0, notice: 0, confirm: 1, read_only: 2 });
+
+/** The level that holds back more; on a tie, `now`. */
+export function stricterLevel(atStart, now) {
+  return HOLDS_BACK[atStart] > HOLDS_BACK[now] ? atStart : now;
 }
 
 /**

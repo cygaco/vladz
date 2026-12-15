@@ -21,6 +21,7 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HANDLE, NAME } from "../helper/src/name.js";
+import { CEILING_LEVEL, PERMISSION_LEVELS, READ_ONLY_LEVEL, isCeilingLevel, isValidPermissionLevel } from "../helper/src/permission.js";
 
 const AGENT_FILE = "vladz.md";
 const RECORD_FILE = ".vladz-install.json";
@@ -49,6 +50,15 @@ Claude Code (claude mcp add). Run it again to update.
                    history stays. If vladz.md was edited, or is not ours, it
                    stops first and removes nothing: move that file out of the
                    agents folder, then run it again
+  --permission <level>
+                   set how much ${NAME}'s helper does without asking you:
+                   confirm (the default: it asks you before each job),
+                   notice or auto (it asks nothing: Claude Code's own tool
+                   prompt, which "always allow" or auto mode skips, is the
+                   only check left) or read_only (no jobs). Saved in
+                   vladz/permission.json in your Claude config folder (or in
+                   VLADZ_DATA_DIR), so it counts for every project of yours,
+                   from your next session.
   --dry-run        show what would happen; write nothing
   --help           show this help
 
@@ -58,7 +68,7 @@ class UsageError extends Error {}
 class Refusal extends Error {}
 
 function parseArgs(argv) {
-  const opts = { project: null, target: null, uninstall: false, dryRun: false, help: false };
+  const opts = { project: null, target: null, uninstall: false, dryRun: false, help: false, permission: null };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") opts.help = true;
@@ -68,9 +78,17 @@ function parseArgs(argv) {
       const value = argv[++i];
       if (!value || value.startsWith("--")) throw new UsageError(`${arg} needs a folder`);
       opts[arg.slice(2)] = value;
+    } else if (arg === "--permission") {
+      const value = argv[++i];
+      if (isCeilingLevel(value)) {
+        throw new UsageError(`"${CEILING_LEVEL}" is not a level you can pick; to stop all jobs use ${READ_ONLY_LEVEL}`);
+      }
+      if (!isValidPermissionLevel(value)) throw new UsageError(`--permission must be one of ${PERMISSION_LEVELS.join(" | ")}`);
+      opts.permission = value;
     } else throw new UsageError(`unknown option: ${arg}`);
   }
   if (opts.project && opts.target) throw new UsageError("use --project or --target, not both");
+  if (opts.permission && opts.uninstall) throw new UsageError("--permission is for installing, not with --uninstall");
   return opts;
 }
 
@@ -660,7 +678,9 @@ function cleanUpOld(paths, dryRun, say, complain) {
   const dataKinds = ["journal", "jobs", "back-office"].filter((name) => look(join(old.dataDir, name)));
   const oldPermission = join(old.dataDir, "permission.json");
   const newPermission = join(paths.dataDir, "permission.json");
+  // A level named with --permission wins over the older install's.
   const carryPermission =
+    !paths.permission &&
     !sameFile(old.dataDir, paths.dataDir) &&
     look(oldPermission)?.isFile() === true &&
     !look(newPermission) &&
@@ -901,6 +921,29 @@ function sayHowToStart(paths, say) {
   );
 }
 
+/**
+ * Writes the level named with --permission into the person's data folder. Only then:
+ * without the option the file is never touched. The folder is per user, so the level
+ * counts for every project that uses it.
+ */
+function setPermission(paths, level, dryRun, say) {
+  const file = join(paths.dataDir, "permission.json");
+  if (dryRun) {
+    say(`Would set the permission level to ${level} in ${file}`);
+    return;
+  }
+  refuseSymlink(paths.dataDir);
+  refuseSymlink(file);
+  const stat = look(file);
+  if (stat && !stat.isFile()) throw new Refusal(`${file} exists but is not a regular file`);
+  ensureWritableDir(paths.dataDir);
+  writeAtomic(file, `${JSON.stringify({ permissionLevel: level })}\n`);
+  say(`Permission level set to ${level} in ${file}, for every project of yours, from your next session.`);
+  if (level === "notice" || level === "auto") {
+    say("At notice and auto the helper asks nothing; Claude Code's own tool prompt is the only check left.");
+  }
+}
+
 function install(paths, dryRun, say, complain) {
   if (Number(process.versions.node.split(".")[0]) < 22) throw new Refusal(`${NAME} needs Node 22 or newer`);
   // Read everything first: an incomplete copy of the repo changes nothing.
@@ -909,6 +952,7 @@ function install(paths, dryRun, say, complain) {
   if (!cleanUpOld(paths, dryRun, say, complain)) return false;
   installAgent(paths, agent, dryRun, say);
   const registered = installHelper(paths, helper, dryRun, say, complain);
+  if (registered && paths.permission) setPermission(paths, paths.permission, dryRun, say);
   if (dryRun) say("Dry run: nothing was written.");
   else if (registered) sayHowToStart(paths, say);
   return registered;
@@ -929,7 +973,7 @@ function main(argv) {
       say(USAGE);
       return 0;
     }
-    const paths = locate(opts);
+    const paths = { ...locate(opts), permission: opts.permission };
     const complain = (line) => console.error(line);
     return (opts.uninstall ? uninstall : install)(paths, opts.dryRun, say, complain) ? 0 : 1;
   } catch (err) {

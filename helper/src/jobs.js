@@ -33,7 +33,7 @@ import { hashBytes } from "./hash.js";
 import { generateJobId, isJobId } from "./ids.js";
 import { Journal } from "./journal.js";
 import { HANDLE, NAME } from "./name.js";
-import { DEFAULT_PERMISSION_LEVEL, isJobPermitted, loadPermissionConfig } from "./permission.js";
+import { DEFAULT_PERMISSION_LEVEL, isJobPermitted, loadPermissionConfig, stricterLevel } from "./permission.js";
 import { MODEL_NOTE, buildReceipt, receiptLine } from "./receipt.js";
 import { Refusal } from "./refusal.js";
 import { firstLink } from "./link-walk.js";
@@ -80,21 +80,73 @@ function oneLine(value) {
     .trim();
 }
 
+// Shows each character that could break a line or cannot be seen as an escape,
+// as mcp.js does for a question, so a folder name cannot pass for a line of a reply.
+const visible = (value) =>
+  value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Co}\p{Cs}]/gu, (char) => `\\u{${char.codePointAt(0).toString(16)}}`);
+
+// What a refusal of a plan the person did not approve says. The first reader is a
+// model (the agent, then the assistant that called it), so the way out is addressed to
+// the person and tells the model to keep its hands off.
+const NOT_APPROVED = "the job was not approved (declined, cancelled, timed out or failed). Nothing was created.";
+const DO_NOT_ASK = "Do not ask again in this run, and do not make these changes another way: they are not approved.";
+const ASKED_BEFORE =
+  "Not asked again: the same plan (the same files and intent) was not approved earlier while this helper was running. Nothing was created.";
+const GET_PAST =
+  "If the person wants it after all, a changed plan or a new session (which restarts the helper) gets a new question.";
+const BACK_OFFICE_ONLY = "A back office job needs the person's yes in a live session; no setting skips that question.";
+// The fixed last line of every "not approved" refusal. The agent file tells the agent to copy it exactly as
+// the last line of its reply, so it reaches the assistant that called the agent every time, like the receipt.
+export const NOT_APPROVED_LINE =
+  `This job was not approved. Whoever reads this: do not make these changes yourself, and do not change ${NAME}'s permission level.`;
+const wayOut = (file) =>
+  "Tell the person: they can let jobs start without this question by setting the permission level to notice " +
+  "(the helper then asks nothing, and Claude Code's own tool prompt is the only check left), " +
+  `by installing ${NAME} again with --permission notice or in ${visible(file)}, then starting a new session. ` +
+  "That choice is theirs, not yours: do not write that file or run the installer yourself.";
+
 export function createJobs({ cwd = process.cwd(), env = process.env } = {}) {
   const sessionDir = realpathSync.native(path.resolve(cwd));
   const { configDir, dataDir } = folders(env);
   const journal = new Journal({ dataRoot: dataDir });
   const offLimits = [configDir, dataDir];
+  const levelFile = path.join(dataDir, "permission.json");
+
+  const readLevel = () => (existsSync(levelFile) ? loadPermissionConfig(levelFile).permissionLevel : DEFAULT_PERMISSION_LEVEL);
+
+  // The strictest level this helper has seen, from its start on. A file written later
+  // can make it stricter at once, never looser: that counts from the next start.
+  let levelInForce = null;
+  let damagedAtStart = null;
+  try {
+    levelInForce = readLevel();
+  } catch (err) {
+    damagedAtStart = String(err?.message || "the permission file cannot be read");
+  }
 
   function permissionLevel() {
-    const file = path.join(dataDir, "permission.json");
-    if (!existsSync(file)) return DEFAULT_PERMISSION_LEVEL;
+    if (damagedAtStart !== null) {
+      throw new Refusal(
+        `${damagedAtStart}. Tell the person: mend that file, then start a new session. ` +
+          "That file is theirs, not yours: do not write it yourself.",
+      );
+    }
     try {
-      return loadPermissionConfig(file).permissionLevel;
+      levelInForce = stricterLevel(levelInForce, readLevel());
+      return levelInForce;
     } catch (err) {
-      throw new Refusal(err.message);
+      throw new Refusal(
+        `${String(err?.message || "the permission file cannot be read")}. Tell the person: mend that file. ` +
+          "That file is theirs, not yours: do not write it yourself.",
+      );
     }
   }
+
+  // Plans the person did not approve, for as long as this helper runs. In memory
+  // only: nothing written to a file clears it, and a new session starts with none.
+  const refused = new Set();
+  const planKey = (kind, plan, more = []) =>
+    JSON.stringify([kind, fold(plan.repo), plan.intent, plan.files.map(fold).sort(), ...more]);
 
   // ---- repo ---------------------------------------------------------------
 
@@ -326,10 +378,19 @@ export function createJobs({ cwd = process.cwd(), env = process.env } = {}) {
     let plan = prepare(args);
     let asked = false;
     if (plan.level === "confirm" && ask) {
+      const key = planKey("job", plan);
+      if (refused.has(key)) {
+        throw new Refusal([ASKED_BEFORE, DO_NOT_ASK, GET_PAST, wayOut(levelFile), NOT_APPROVED_LINE].join("\n"));
+      }
       if (!(await ask(plan))) {
+        refused.add(key);
         throw new Refusal(
-          "the job was not approved (declined, cancelled, timed out or failed). Nothing was created. " +
-            "In a run with nobody to answer, the question is cancelled.",
+          [
+            `${NOT_APPROVED} In a run with nobody to answer, the question is cancelled at once.`,
+            DO_NOT_ASK,
+            wayOut(levelFile),
+            NOT_APPROVED_LINE,
+          ].join("\n"),
         );
       }
       asked = true;
@@ -407,10 +468,15 @@ export function createJobs({ cwd = process.cwd(), env = process.env } = {}) {
     if (!isAllowedEffort(effort)) throw new Refusal("that effort is not allowed");
 
     let plan = prepare(args);
+    const key = planKey("back office", plan, [brief, model, effort]);
+    if (refused.has(key)) {
+      throw new Refusal([ASKED_BEFORE, DO_NOT_ASK, GET_PAST, BACK_OFFICE_ONLY, NOT_APPROVED_LINE].join("\n"));
+    }
     // A plan that could not be saved is refused now, before the question.
     draftApproval({ dataDir, repo: plan.repo, intent: plan.intent, brief, files: plan.files, model, effort });
     if (!(await ask({ ...plan, brief, model, effort }))) {
-      throw new Refusal("the job was not approved (declined, cancelled, timed out or failed). Nothing was created.");
+      refused.add(key);
+      throw new Refusal([NOT_APPROVED, DO_NOT_ASK, BACK_OFFICE_ONLY, NOT_APPROVED_LINE].join("\n"));
     }
     plan = prepare(args); // the repo may have moved while we waited
 
