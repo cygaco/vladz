@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.1
+
+- Added standardized `SECURITY.md` (GitHub Private Vulnerability Reporting, Responsible Disclosure policy, 48-hour acknowledgement target, and good-faith safe harbor).
+- Added `CONTRIBUTING.md` with three `good-first-issue` contribution paths and offline verification instructions.
+- Fixed the installer version-parity test so `npm test` passes cleanly inside standalone public clones without requiring an internal `export/package.json` directory.
+- Polished the 1-minute install guide with a safe `--dry-run` preview example in `README.md`.
+
 ## 0.9.0
 
 - VladZ merges its own finished job, with a new helper tool, into the branch the job started from, and only while you are on that branch: at `notice` and `auto` without a question, at `confirm` only with your yes, and never when nobody can answer. It makes only a fast-forward or a clean merge, worked out before anything is touched, with rename detection off, and every file the merge changes must be one the job's plan named. Your branch only moves forward; the merge never stashes your work or overwrites an ignored file of yours. A conflict, an uncommitted or untracked file of yours where the job writes, a job branch changed after the job finished, or a file in the job's commit that its plan did not name stops it with nothing changed. The reply gives the undo line. A refusal ends with one fixed line asking whoever reads it not to merge the job themselves and not to change the level.

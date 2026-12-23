@@ -2,15 +2,25 @@
 
 VladZ is a virtual co-founder and vibe-code buddy that runs inside your own Claude Code, on your own Claude subscription: it reads your repo, talks your product through with you, tells you how ready it is to launch, and makes small changes only on a branch you can undo.
 
-## Start
+## 1-Minute Install
 
-You need Claude Code, git and Node 22 or newer. Install it with one line, in bash (on Windows, Git Bash):
+You need Claude Code, git, and Node 22 or newer. Preview what the installer will write first (`--dry-run` changes nothing), then install with one command.
+
+**bash (macOS, Linux, Git Bash):**
 
 ```bash
-git clone https://github.com/cygaco/vladz && node vladz/install/install.mjs
+git clone https://github.com/cygaco/vladz.git
+node vladz/install/install.mjs --dry-run
+node vladz/install/install.mjs
 ```
 
-In Windows PowerShell, run the two parts as two lines (`git clone https://github.com/cygaco/vladz`, then `node vladz/install/install.mjs`).
+**Windows PowerShell:**
+
+```powershell
+git clone https://github.com/cygaco/vladz.git
+node vladz/install/install.mjs --dry-run
+node vladz/install/install.mjs
+```
 
 Then, in your project's folder:
 
@@ -117,8 +127,23 @@ The file also asks for `effort: high`. `claude --help` does not document agent f
 npm test
 ```
 
-Both suites run (the installer and the helper). They use a stand-in for `claude`.
+Both suites run offline (the installer and the helper). They use a stand-in for `claude` inside temporary folders and never touch your real Claude config folder.
 
-## Licence
+## Contributing & Good First Issues
 
-GNU Affero General Public License v3.0, see `LICENSE`.
+Want to help? See [CONTRIBUTING.md](CONTRIBUTING.md). Three clear `good-first-issue` paths to start with:
+
+1. Verify macOS and Linux installer behavior with Node 22+ and document verified platforms.
+2. Add static launch-readiness detectors to `helper/src/audit-launch.js` with matching tests in `helper/test/audit.test.js`.
+3. Expand PostgreSQL Row-Level Security edge-case parsing in `helper/src/audit-sql.js` with new test fixtures.
+
+## Companion Links
+
+- **Virtual Co-Founder Overview:** [https://www.vladz.ai/virtual-cofounder](https://www.vladz.ai/virtual-cofounder)
+- **Free 5-Area Launch Check:** [https://www.vladz.ai/check](https://www.vladz.ai/check)
+- **Security Research Hub:** [https://www.vladz.ai/research/security](https://www.vladz.ai/research/security)
+- **Independent AI Coding Benchmarks:** [https://founderbench.ai](https://founderbench.ai)
+
+## Security & Licence
+
+To report a security issue privately, see [SECURITY.md](SECURITY.md). Licensed under the GNU Affero General Public License v3.0, see [LICENSE](LICENSE).

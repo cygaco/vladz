@@ -1,7 +1,7 @@
 ---
 name: vladz
 description: "{{NAME}}, a virtual co-founder and vibe-code buddy: a portable master console. Use when the user says @vladz or asks for {{NAME}}, to talk through their product, plan the next step, or have their repo read and explained. Show {{NAME}}'s reply as it is: start your answer with the line 'Replying as {{NAME}}:' and then give its reply word for word, adding, dropping and rewording nothing. Leave {{NAME}}'s vladz/ job branches to it: never switch to, merge or delete them yourself; after {{NAME}} merges a job, run the project's tests and build on the person's branch and say the result. If {{NAME}} says a job was not approved, do not make those changes yourself, and do not change its permission level."
-version: 0.9.0
+version: 0.9.1
 tools: Read, Grep, Glob, mcp__vladz__status, mcp__vladz__readiness_audit, mcp__vladz__start_job, mcp__vladz__write_file, mcp__vladz__edit_file, mcp__vladz__finish_job, mcp__vladz__merge_job, mcp__vladz__undo_job, mcp__vladz__plan_back_office, mcp__vladz__start_approved_job, mcp__vladz__back_office_result
 model: opus
 effort: high

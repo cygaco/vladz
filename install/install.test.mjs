@@ -808,9 +808,11 @@ test("the registered server name, the agent file's tool list and the server's to
 
 test("the agent file and the helper carry the same version", () => {
   const { version } = JSON.parse(read(join(repo, "helper", "package.json")));
-  assert.equal(version, "0.9.0");
+  assert.equal(version, "0.9.1");
   for (const file of ["package.json", "export/package.json"]) {
-    assert.equal(JSON.parse(read(join(repo, file))).version, "0.9.0", file);
+    if (existsSync(join(repo, file))) {
+      assert.equal(JSON.parse(read(join(repo, file))).version, "0.9.1", file);
+    }
   }
   assert.equal(/^version:[ \t]*(\S+)/m.exec(agentText)[1], version);
 });
